@@ -386,7 +386,7 @@
     "selectCustomVirtualCapture": "Select the corresponding capture endpoint",
     "savedVirtualCaptureUnavailable": "Saved virtual read endpoint is currently unavailable",
     "confirmCustomPair": "I confirm this is a virtual audio pair and will not play through speakers or headphones",
-    "confirmCustomPairHelp": "Confirmation is saved for the current endpoint pair. Reinstalling the driver or changing endpoint IDs requires confirmation again.",
+    "confirmCustomPairHelp": "Verify that the write endpoint feeds the selected read endpoint without feeding the physical microphone or playback reference. Confirm again if either endpoint ID or name changes.",
     "customPairIncomplete": "Select both write and read endpoints for the virtual device.",
     "customPairUnconfirmed": "Confirm that the selected endpoints form a virtual audio device pair.",
     "manageTrustedDevices": "Manage confirmed devices",

@@ -104,12 +104,7 @@ pub(crate) fn apply_default_virtual_device(
     false
 }
 
-/// Decides whether the audio route is usable, and if not, which of the three things the user has to
-/// fix.
-///
-/// **This function's behaviour is defined by `fixtures/route-validation-cases.json`, and
-/// `getConfigurationIssue` in `src/routeValidation.ts` must satisfy the same vectors.** The frontend keeps its own copy so it can price an unapplied draft without a round trip; the fixture is what stops the
-/// two from drifting apart. Add a vector for a new rule — do not add an inline test here.
+/// Classifies the selected route for both the native UI and audio runtime.
 pub fn configuration_issue(
     settings: &EngineSettings,
     endpoints: &[EndpointDescriptor],
@@ -191,7 +186,15 @@ pub(crate) fn opened_virtual_output_issue(
         .filter(|endpoint| !(endpoint.flow == DataFlow::Render && endpoint.id == opened_output.id))
         .cloned()
         .collect::<Vec<_>>();
-    verified.push(opened_output.clone());
+    let mut verified_output = opened_output.clone();
+    // WASAPI stream descriptors do not include default roles. Keep the roles from the
+    // current enumeration so revalidation can still detect the default playback endpoint.
+    if let Some(enumerated) = find_endpoint(endpoints, DataFlow::Render, &opened_output.id) {
+        verified_output
+            .default_roles
+            .clone_from(&enumerated.default_roles);
+    }
+    verified.push(verified_output);
     configuration_issue(settings, &verified)
 }
 
@@ -239,24 +242,26 @@ pub(crate) fn notification_probe_route_safe(
     let Some(capture) = selected_physical_capture(settings, endpoints) else {
         return false;
     };
-    if is_standard_vb_cable_capture(capture) {
-        return false;
-    }
-    let Some(virtual_capture_id) = settings.virtual_capture_endpoint_id.as_deref() else {
-        return true;
-    };
-    if capture.id == virtual_capture_id
-        || trusted_virtual_capture_name_matches(settings, virtual_capture_id, capture)
+    notification_probe_capture_safe(settings, capture, endpoints)
+}
+
+pub(crate) fn notification_probe_capture_safe(
+    settings: &EngineSettings,
+    capture: &EndpointDescriptor,
+    endpoints: &[EndpointDescriptor],
+) -> bool {
+    let virtual_capture = configured_virtual_capture(settings, endpoints);
+    // The off-time probe can run with unconfirmed routing settings.
+    if settings.virtual_device_mode == Some(VirtualDeviceMode::Custom)
+        && virtual_capture.is_some_and(|endpoint| same_known_group(capture, endpoint))
+        && !custom_pair_confirmed(settings, endpoints)
     {
         return false;
     }
-    let Some(virtual_capture) = find_endpoint(endpoints, DataFlow::Capture, virtual_capture_id)
-    else {
-        // A default capture with a configured but currently missing virtual return is ambiguous;
-        // suppress the optional probe until Windows enumerates the route again.
-        return settings.capture_endpoint_id.is_some();
-    };
-    !same_endpoint_or_group(capture, virtual_capture)
+    !capture_is_virtual_return(settings, capture, virtual_capture)
+        && (settings.capture_endpoint_id.is_some()
+            || settings.virtual_capture_endpoint_id.is_none()
+            || virtual_capture.is_some())
 }
 
 pub(crate) fn default_multimedia_capture(
@@ -318,9 +323,7 @@ fn vb_cable_configuration_issue(
     }
     let capture = selected_physical_capture(settings, endpoints);
     if capture.is_some_and(|capture| {
-        same_endpoint_or_group(capture, pair.capture)
-            || same_endpoint_or_group(capture, pair.render)
-            || is_standard_vb_cable_capture(capture)
+        capture_conflicts_with_bridge(settings, capture, Some(pair.render), Some(pair.capture))
     }) {
         return Some(ConfigurationIssue::PhysicalCaptureRequired {
             virtual_capture_endpoint_id: capture.map(|endpoint| endpoint.id.clone()),
@@ -330,7 +333,7 @@ fn vb_cable_configuration_issue(
     render_conflict(settings, endpoints, pair.render)
 }
 
-fn selected_render<'a>(
+pub(crate) fn selected_render<'a>(
     settings: &EngineSettings,
     endpoints: &'a [EndpointDescriptor],
 ) -> Option<&'a EndpointDescriptor> {
@@ -406,18 +409,7 @@ fn known_offline_vb_cable_safety_issue(
         .as_deref()
         .and_then(|id| find_endpoint(endpoints, DataFlow::Capture, id));
     if capture.is_some_and(|physical| {
-        is_standard_vb_cable_capture(physical)
-            || trusted_virtual_capture_name_matches(
-                settings,
-                settings
-                    .virtual_capture_endpoint_id
-                    .as_deref()
-                    .unwrap_or_default(),
-                physical,
-            )
-            || virtual_render.is_some_and(|endpoint| same_endpoint_or_group(physical, endpoint))
-            || virtual_capture.is_some_and(|endpoint| same_endpoint_or_group(physical, endpoint))
-            || settings.virtual_capture_endpoint_id.as_deref() == Some(physical.id.as_str())
+        capture_conflicts_with_bridge(settings, physical, virtual_render, virtual_capture)
     }) {
         return Some(ConfigurationIssue::PhysicalCaptureRequired {
             virtual_capture_endpoint_id: capture.map(|endpoint| endpoint.id.clone()),
@@ -447,50 +439,22 @@ fn custom_configuration_issue(
     settings: &EngineSettings,
     endpoints: &[EndpointDescriptor],
 ) -> Option<ConfigurationIssue> {
-    let (Some(output_id), Some(virtual_capture_id)) = (
-        settings.output_endpoint_id.as_deref(),
-        settings.virtual_capture_endpoint_id.as_deref(),
-    ) else {
+    if settings.output_endpoint_id.is_none() || settings.virtual_capture_endpoint_id.is_none() {
         return Some(ConfigurationIssue::VirtualDeviceRequired {
             reason: VirtualDeviceIssueReason::CustomPairIncomplete,
         });
-    };
-    let Some(trusted_pair) = find_trusted_pair(
-        output_id,
-        virtual_capture_id,
-        &settings.trusted_virtual_audio_pairs,
-    ) else {
-        return Some(ConfigurationIssue::VirtualDeviceRequired {
-            reason: VirtualDeviceIssueReason::CustomPairUnconfirmed,
-        });
-    };
-    let virtual_render = find_endpoint(endpoints, DataFlow::Render, output_id);
-    let virtual_capture = find_endpoint(endpoints, DataFlow::Capture, virtual_capture_id);
-    if virtual_render.is_some_and(|endpoint| {
-        !trusted_name_matches(&trusted_pair.render_name, &endpoint.friendly_name)
-    }) || virtual_capture.is_some_and(|endpoint| {
-        !trusted_name_matches(&trusted_pair.capture_name, &endpoint.friendly_name)
-    }) {
+    }
+    if !custom_pair_confirmed(settings, endpoints) {
         return Some(ConfigurationIssue::VirtualDeviceRequired {
             reason: VirtualDeviceIssueReason::CustomPairUnconfirmed,
         });
     }
+    let virtual_render = configured_output(settings, endpoints);
+    let virtual_capture = configured_virtual_capture(settings, endpoints);
 
     let physical_capture = selected_physical_capture(settings, endpoints);
-    if physical_capture.is_some_and(is_standard_vb_cable_capture)
-        || physical_capture.is_some_and(|physical| {
-            trusted_virtual_capture_name_matches(settings, virtual_capture_id, physical)
-        })
-    {
-        return Some(ConfigurationIssue::PhysicalCaptureRequired {
-            virtual_capture_endpoint_id: physical_capture.map(|endpoint| endpoint.id.clone()),
-        });
-    }
     if physical_capture.is_some_and(|physical| {
-        virtual_render
-            .is_some_and(|virtual_render| same_endpoint_or_group(physical, virtual_render))
-            || virtual_capture
-                .is_some_and(|virtual_capture| same_endpoint_or_group(physical, virtual_capture))
+        capture_conflicts_with_bridge(settings, physical, virtual_render, virtual_capture)
     }) {
         return Some(ConfigurationIssue::PhysicalCaptureRequired {
             virtual_capture_endpoint_id: physical_capture.map(|endpoint| endpoint.id.clone()),
@@ -505,22 +469,15 @@ fn render_conflict(
     endpoints: &[EndpointDescriptor],
     output: &EndpointDescriptor,
 ) -> Option<ConfigurationIssue> {
-    if !settings.dsp.aec.enabled {
-        return None;
-    }
-    let render = if settings.follow_default_render {
-        endpoints.iter().find(|endpoint| {
-            endpoint.flow == DataFlow::Render
-                && endpoint.default_roles.contains(&DeviceRole::Multimedia)
-        })
-    } else {
-        settings
-            .render_endpoint_id
-            .as_deref()
-            .and_then(|id| find_endpoint(endpoints, DataFlow::Render, id))
-    };
-    let render = render?;
-    if !same_endpoint_or_group(render, output) {
+    render_output_conflict(settings, selected_render(settings, endpoints)?, output)
+}
+
+pub(crate) fn render_output_conflict(
+    settings: &EngineSettings,
+    render: &EndpointDescriptor,
+    output: &EndpointDescriptor,
+) -> Option<ConfigurationIssue> {
+    if !route_endpoints_conflict(settings, render, output) {
         return None;
     }
     Some(ConfigurationIssue::VirtualRouteConflict {
@@ -533,15 +490,76 @@ fn render_conflict(
     })
 }
 
-pub fn trusted_virtual_capture_name_matches(
+/// Uses the same physical input rules for endpoint lists and the opened capture stream.
+pub fn physical_capture_conflicts(
     settings: &EngineSettings,
-    configured_capture_id: &str,
     capture: &EndpointDescriptor,
+    endpoints: &[EndpointDescriptor],
 ) -> bool {
+    capture_conflicts_with_bridge(
+        settings,
+        capture,
+        configured_output(settings, endpoints),
+        configured_virtual_capture(settings, endpoints),
+    )
+}
+
+fn capture_conflicts_with_bridge(
+    settings: &EngineSettings,
+    capture: &EndpointDescriptor,
+    output: Option<&EndpointDescriptor>,
+    virtual_capture: Option<&EndpointDescriptor>,
+) -> bool {
+    capture_is_virtual_return(settings, capture, virtual_capture)
+        || output.is_some_and(|output| route_endpoints_conflict(settings, capture, output))
+}
+
+fn capture_is_virtual_return(
+    settings: &EngineSettings,
+    capture: &EndpointDescriptor,
+    virtual_capture: Option<&EndpointDescriptor>,
+) -> bool {
+    let name = capture.friendly_name.to_ascii_lowercase();
+    if name.contains("cable output") || name.contains("vb-audio virtual cable") {
+        return true;
+    }
+    if virtual_capture.is_some_and(|endpoint| route_endpoints_conflict(settings, capture, endpoint))
+    {
+        return true;
+    }
+    let Some(configured_id) = settings.virtual_capture_endpoint_id.as_deref() else {
+        return false;
+    };
+    if capture.id == configured_id {
+        return true;
+    }
+    // A re-enumerated virtual return can have a different endpoint ID.
     settings.trusted_virtual_audio_pairs.iter().any(|pair| {
-        pair.capture_endpoint_id == configured_capture_id
+        pair.capture_endpoint_id == configured_id
             && trusted_name_matches(&pair.capture_name, &capture.friendly_name)
     })
+}
+
+/// Retains confirmation for offline endpoints and rechecks the identity of each visible end.
+pub fn custom_pair_confirmed(settings: &EngineSettings, endpoints: &[EndpointDescriptor]) -> bool {
+    if settings.virtual_device_mode != Some(VirtualDeviceMode::Custom) {
+        return false;
+    }
+    let (Some(output_id), Some(capture_id)) = (
+        settings.output_endpoint_id.as_deref(),
+        settings.virtual_capture_endpoint_id.as_deref(),
+    ) else {
+        return false;
+    };
+    find_trusted_pair(output_id, capture_id, &settings.trusted_virtual_audio_pairs).is_some_and(
+        |pair| {
+            configured_output(settings, endpoints).is_none_or(|endpoint| {
+                trusted_name_matches(&pair.render_name, &endpoint.friendly_name)
+            }) && configured_virtual_capture(settings, endpoints).is_none_or(|endpoint| {
+                trusted_name_matches(&pair.capture_name, &endpoint.friendly_name)
+            })
+        },
+    )
 }
 
 fn find_trusted_pair<'a>(
@@ -602,8 +620,16 @@ pub fn same_known_group(left: &EndpointDescriptor, right: &EndpointDescriptor) -
         .is_some_and(|(left, right)| !left.is_empty() && left == right)
 }
 
-pub fn same_endpoint_or_group(left: &EndpointDescriptor, right: &EndpointDescriptor) -> bool {
-    left.id == right.id || same_known_group(left, right)
+pub(crate) fn route_endpoints_conflict(
+    settings: &EngineSettings,
+    left: &EndpointDescriptor,
+    right: &EndpointDescriptor,
+) -> bool {
+    // A custom bridge can use separate Windows endpoints on the same interface.
+    // The container identifies hardware, not the signal path in its mixer.
+    left.id == right.id
+        || (settings.virtual_device_mode != Some(VirtualDeviceMode::Custom)
+            && same_known_group(left, right))
 }
 
 #[cfg(test)]
@@ -707,13 +733,7 @@ mod tests {
         );
     }
 
-    /// The shared specification for `configuration_issue`. Every vector also runs against
-    /// `getConfigurationIssue` in `src/routeValidation.ts` (see `src/routeValidation.test.ts`) —
-    /// that is the
-    /// only thing keeping two implementations of the same safety rules from drifting apart.
-    ///
-    /// The vectors carry the current settings schema. First-run default selection is deliberately
-    /// separate and has no compatibility or migration behavior.
+    /// Routing cases shared by the runtime and native UI.
     #[derive(serde::Deserialize)]
     struct RouteValidationCase {
         name: String,
@@ -766,6 +786,78 @@ mod tests {
         assert_eq!(
             route_wait_reason(&settings, &endpoints).code,
             PrimaryReasonCode::AudioDeviceFailure,
+        );
+    }
+
+    #[test]
+    fn shared_interface_passes_runtime_readiness_but_exact_endpoint_conflicts_still_fail() {
+        let case = shared_cases()
+            .into_iter()
+            .find(|case| case.settings.output_endpoint_id.as_deref() == Some("vc-write"))
+            .expect("shared-interface fixture");
+        let mut settings = case.settings;
+        let mut endpoints = case.endpoints;
+        assert!(processing_route_ready(&settings, &endpoints));
+        assert!(fallback_route_ready(&settings, &endpoints));
+
+        let unconfirmed = EngineSettings {
+            trusted_virtual_audio_pairs: Vec::new(),
+            ..settings.clone()
+        };
+        assert!(!notification_probe_route_safe(&unconfirmed, &endpoints));
+        assert!(!processing_route_ready(&unconfirmed, &endpoints));
+
+        let mut duplicate_name = endpoints.clone();
+        duplicate_name[1].friendly_name = endpoints[3].friendly_name.clone();
+        assert!(matches!(
+            configuration_issue(&settings, &duplicate_name),
+            Some(ConfigurationIssue::PhysicalCaptureRequired { .. })
+        ));
+
+        settings.follow_default_render = true;
+        settings.capture_endpoint_id = None;
+        assert!(processing_route_ready(&settings, &endpoints));
+
+        endpoints[0].default_roles.clear();
+        endpoints[2].default_roles.push(DeviceRole::Multimedia);
+        let mut opened_output = endpoints[2].clone();
+        opened_output.default_roles.clear();
+        let conflict = Some(ConfigurationIssue::VirtualRouteConflict {
+            kind: VirtualRouteConflictKind::DefaultRender,
+            endpoint_id: opened_output.id.clone(),
+        });
+        assert_eq!(configuration_issue(&settings, &endpoints), conflict);
+        assert_eq!(
+            opened_virtual_output_issue(&settings, &opened_output, &endpoints),
+            conflict
+        );
+
+        settings.capture_endpoint_id = Some(endpoints[3].id.clone());
+        assert!(!notification_probe_route_safe(&settings, &endpoints));
+        assert!(matches!(
+            configuration_issue(&settings, &endpoints),
+            Some(ConfigurationIssue::PhysicalCaptureRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn vb_cable_rejects_a_reference_in_the_same_container() {
+        let mut endpoints = cable_pair().to_vec();
+        endpoints.push(endpoint(
+            "another-playback",
+            "Another playback endpoint",
+            DataFlow::Render,
+            Some("cable"),
+            vec![DeviceRole::Multimedia],
+        ));
+        let mut settings = EngineSettings::default();
+        assert!(apply_default_virtual_device(&mut settings, &endpoints));
+        assert_eq!(
+            render_conflict(&settings, &endpoints, &endpoints[0]),
+            Some(ConfigurationIssue::VirtualRouteConflict {
+                kind: VirtualRouteConflictKind::DefaultRender,
+                endpoint_id: "another-playback".to_owned(),
+            })
         );
     }
 
