@@ -1285,7 +1285,11 @@ impl Workspace {
             }
             Action::Slider(_) => {}
             Action::FocusRoute(id) => {
+                let offset = (self.page == 1).then(|| self.scroll.offset());
                 self.navigate(1);
+                if let Some(offset) = offset {
+                    self.scroll.set_offset(offset);
+                }
                 self.pending_control_scroll = Some(id.into());
             }
             Action::Refresh => self.send(ApplicationCommand::Refresh, false),
@@ -3560,24 +3564,6 @@ impl Render for Workspace {
             .child(fixture_evidence::marker(format!("view-heading-{id}")))
             .child(body);
         let page = self.reveal(div().flex_none().child(page), ("page", self.page));
-        if let Some(target) = self.pending_control_scroll.take() {
-            // Route controls are built only after navigation. Resolve their bounds after layout.
-            cx.on_next_frame(window, move |s, window, cx| {
-                if s.page != 1 {
-                    return;
-                }
-                if let Some(focus) = s.focuses.borrow().get(&target) {
-                    focus.focus(window);
-                }
-                if let Some(bounds) = s.control_bounds.borrow().get(&target) {
-                    let delta = s.scroll.bounds().top() + px(14.) - bounds.top();
-                    let y =
-                        (s.scroll.offset().y + delta).clamp(-s.scroll.max_offset().height, px(0.));
-                    s.scroll.set_offset(point(px(0.), y));
-                }
-                cx.notify();
-            });
-        }
         let mut main = div().flex_1().min_h_0().flex().flex_col().child(
             div()
                 .flex_none()

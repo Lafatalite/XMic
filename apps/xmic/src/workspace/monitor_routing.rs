@@ -11,6 +11,28 @@ use xmic_engine_protocol::{
 use xmic_platform_api::{DeviceRole, EndpointDescriptor};
 
 const ACTIVE_ROUTE_ZH_FONT: &str = "Microsoft YaHei";
+const ROUTING_GAP: f32 = 14.;
+
+// Rows and controls share the page's animated origin and scroll offset. Measure
+// relative to the first row so neither affects the final scroll position.
+fn route_scroll_offset(
+    rows: &[Bounds<Pixels>],
+    control: Bounds<Pixels>,
+    viewport_height: Pixels,
+    padding: Pixels,
+) -> Option<Pixels> {
+    let origin = rows.first()?.top();
+    let row = rows.iter().find(|row| row.contains(&control.center()))?;
+    let top = row.top() - origin;
+    let available = viewport_height - padding * 2.;
+    if control.bottom() - row.top() <= available {
+        return Some(top);
+    }
+    // On short windows keep the field and its label together, without
+    // pulling the next card into view just to center a low control.
+    let centered = control.center().y - origin - available / 2.;
+    Some(centered.min(row.bottom() - origin - available).max(top))
+}
 
 fn route_tile_value_style(label: &str, value: &str, language: Language) -> (Font, f32) {
     let english = language == Language::English;
@@ -44,7 +66,7 @@ impl Workspace {
             && title != "views.routing.active"
             && !self.layout.narrow_content()
         {
-            (self.layout.content_width - 14.) / 2.
+            (self.layout.content_width - ROUTING_GAP) / 2.
         } else {
             self.layout.content_width
         }
@@ -944,15 +966,28 @@ impl Workspace {
     pub(super) fn configuration_target(&self, issue: &ConfigurationIssue) -> String {
         match issue {
             ConfigurationIssue::PhysicalCaptureRequired { .. } => "select-/captureEndpointId",
-            ConfigurationIssue::VirtualDeviceRequired { .. }
-                if self.draft.settings.as_ref().is_some_and(|s| {
-                    effective_virtual_mode(s, &self.snapshot.as_ref().unwrap().engine.endpoints)
-                        == VirtualDeviceMode::Custom
-                }) =>
-            {
-                "select-/outputEndpointId"
+            ConfigurationIssue::VirtualDeviceRequired { reason } => {
+                let (Some(settings), Some(snapshot)) = (&self.draft.settings, &self.snapshot)
+                else {
+                    return "virtual-mode-vbCable".into();
+                };
+                let endpoints = &snapshot.engine.endpoints;
+                let available =
+                    |id: &Option<String>| endpoints.iter().any(|e| Some(&e.id) == id.as_ref());
+                if effective_virtual_mode(settings, endpoints) == VirtualDeviceMode::VbCable {
+                    "virtual-mode-vbCable"
+                } else if settings.virtual_device_mode != Some(VirtualDeviceMode::Custom)
+                    || !available(&settings.output_endpoint_id)
+                {
+                    "select-/outputEndpointId"
+                } else if !available(&settings.virtual_capture_endpoint_id) {
+                    "select-/virtualCaptureEndpointId"
+                } else if *reason == VirtualDeviceIssueReason::CustomPairUnconfirmed {
+                    "trust-custom-pair"
+                } else {
+                    "select-/outputEndpointId"
+                }
             }
-            ConfigurationIssue::VirtualDeviceRequired { .. } => "virtual-mode-vbCable",
             ConfigurationIssue::VirtualRouteConflict {
                 kind: VirtualRouteConflictKind::FixedRender,
                 ..
@@ -1181,9 +1216,12 @@ impl Workspace {
         } else {
             NoticeTone::Warning
         });
+        // Give wrapped text and actions the same width during measurement
+        // and painting (panel insets, notice insets, then icon and gap).
+        let text_width = self.panel_width("views.routing.virtualBridge") - 32. - 22. - 28.;
         let mut body = div()
-            .min_w_0()
-            .flex_1()
+            .w(px(text_width))
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(5.))
@@ -1226,7 +1264,12 @@ impl Workspace {
                     ),
             );
         }
-        let mut actions = div().mt(px(3.)).flex().flex_wrap().gap(px(6.));
+        let mut actions = div()
+            .w(px(text_width))
+            .mt(px(3.))
+            .flex()
+            .flex_wrap()
+            .gap(px(6.));
         if !advisory {
             actions = actions.child(self.button(
                 "cable",
@@ -1263,7 +1306,7 @@ impl Workspace {
             .child(body)
             .into_any_element()
     }
-    pub(super) fn routing(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn routing(&mut self, p: Palette, cx: &Context<Self>) -> AnyElement {
         let Some(snapshot) = &self.snapshot else {
             return div().into_any_element();
         };
@@ -2007,57 +2050,71 @@ impl Workspace {
             p,
             cx,
         );
-        let grid = if self.layout.narrow_content() {
-            div()
-                .w(px(self.layout.content_width))
-                .flex()
-                .flex_col()
-                .gap(px(14.))
+        // Keep every row in the same non-shrinking stack. In particular, the
+        // wrapped cable installation notice must contribute its full height.
+        let stack = div()
+            .w(px(self.layout.content_width))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(ROUTING_GAP));
+        let stack = if self.layout.narrow_content() {
+            stack
                 .child(physical)
                 .child(virtual_panel)
                 .child(safety)
                 .child(lifecycle)
         } else {
-            div()
-                .w(px(self.layout.content_width))
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(self.layout.content_width))
-                        .grid()
-                        .grid_cols(2)
-                        .gap(px(14.))
-                        .child(physical)
-                        .child(virtual_panel),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(self.layout.content_width))
-                        .grid()
-                        .grid_cols(2)
-                        .gap(px(14.))
-                        .child(safety)
-                        .child(lifecycle),
-                )
+            let row = || {
+                div()
+                    .w(px(self.layout.content_width))
+                    .flex_none()
+                    .flex()
+                    .gap(px(ROUTING_GAP))
+            };
+            stack
+                .child(row().child(physical).child(virtual_panel))
+                .child(row().child(safety).child(lifecycle))
         };
-        div()
-            .w(px(self.layout.content_width))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(grid)
-            .child(self.page_panel(
-                "network",
-                "views.routing.active",
-                "views.routing.activeSubtitle",
-                lines.into_any_element(),
-                None,
-                p,
-                cx,
+        let stack = stack.child(self.page_panel(
+            "network",
+            "views.routing.active",
+            "views.routing.activeSubtitle",
+            lines.into_any_element(),
+            None,
+            p,
+            cx,
+        ));
+        let Some(target) = self.pending_control_scroll.take() else {
+            return stack.into_any_element();
+        };
+        stack
+            .on_children_prepainted(cx.processor(
+                move |s, rows: Vec<Bounds<Pixels>>, window, cx| {
+                    let Some(control) = s.control_bounds.borrow().get(&target).copied() else {
+                        return;
+                    };
+                    let Some(offset) = route_scroll_offset(
+                        &rows,
+                        control,
+                        s.scroll.bounds().size.height,
+                        px(s.layout.page_top),
+                    ) else {
+                        return;
+                    };
+                    let focus = s.focuses.borrow().get(&target).cloned();
+                    cx.on_next_frame(window, move |s, window, cx| {
+                        if s.page != 1 {
+                            return;
+                        }
+                        let y = offset.clamp(px(0.), s.scroll.max_offset().height);
+                        s.scroll.set_offset(point(px(0.), -y));
+                        if let Some(focus) = focus {
+                            focus.focus(window);
+                        }
+                        cx.notify();
+                    });
+                },
             ))
             .into_any_element()
     }
@@ -2111,6 +2168,16 @@ impl Workspace {
                     .expect("fixture virtual capture endpoint");
                 virtual_capture.default_roles.push(DeviceRole::Multimedia);
             }
+            "missing-cable" => {
+                snapshot
+                    .engine
+                    .endpoints
+                    .retain(|e| e.id != "fixture-out" && e.id != "fixture-virtual");
+                snapshot.engine.desired_enabled = false;
+                snapshot
+                    .engine
+                    .transition_to_inactive(EngineState::Off, None);
+            }
             "offline" => {
                 let settings = &mut snapshot.engine.settings;
                 settings.virtual_device_mode = Some(VirtualDeviceMode::VbCable);
@@ -2131,7 +2198,7 @@ impl Workspace {
                 );
                 self.draft.replace(snapshot.engine.settings.clone());
             }
-            "custom" | "trusted" | "trusted-offline" => {
+            "custom" | "custom-incomplete" | "trusted" | "trusted-offline" => {
                 let render = EndpointDescriptor {
                     platform: "windows".into(),
                     id: "fixture-custom-out".into(),
@@ -2148,7 +2215,9 @@ impl Workspace {
                 settings.virtual_device_mode = Some(VirtualDeviceMode::Custom);
                 settings.output_endpoint_id = Some(render.id.clone());
                 settings.virtual_capture_endpoint_id = Some(capture.id.clone());
-                if scenario != "custom" {
+                if scenario == "custom-incomplete" {
+                    settings.virtual_capture_endpoint_id = None;
+                } else if scenario != "custom" {
                     settings
                         .trusted_virtual_audio_pairs
                         .push(TrustedVirtualAudioPair {
@@ -2456,8 +2525,31 @@ fn grouped(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Language, UI_FONT, route_tile_value_style};
-    use gpui::{FontWeight, font};
+    use super::{Language, UI_FONT, route_scroll_offset, route_tile_value_style};
+    use gpui::{Bounds, FontWeight, Pixels, font, point, px, size};
+
+    fn rect(y: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(y)), size(px(700.), px(height)))
+    }
+
+    #[test]
+    fn route_jump_keeps_card_heading_despite_previous_scroll_and_reveal_motion() {
+        for origin in [-600., 0., 7.] {
+            let rows = [rect(origin, 328.), rect(origin + 342., 600.)];
+            let offset = |y| route_scroll_offset(&rows, rect(origin + y, 34.), px(576.), px(22.));
+            assert_eq!(offset(140.), Some(px(0.)));
+            assert_eq!(offset(342. + 390.), Some(px(342.)));
+            assert_eq!(offset(960.), None);
+        }
+    }
+
+    #[test]
+    fn short_route_jump_centers_field_or_stops_at_card_end() {
+        let rows = [rect(100., 600.)];
+        let offset = |y: f32| route_scroll_offset(&rows, rect(100. + y, 34.), px(328.), px(14.));
+        assert_eq!(offset(370.), Some(px(237.)));
+        assert_eq!(offset(530.), Some(px(300.)));
+    }
 
     #[test]
     fn route_tile_value_style_limits_mixed_fallback_to_active_physical_capture() {
