@@ -26,6 +26,8 @@
 *.cpp text eol=lf
 *.h text eol=lf
 *.hpp text eol=lf
+# Keep overlay patches in LF. Each blank context line contains a single space.
+native/webrtc-audio-processing/nree.patch text eol=lf whitespace=-blank-at-eol
 
 # Scripts
 *.ps1 text eol=crlf

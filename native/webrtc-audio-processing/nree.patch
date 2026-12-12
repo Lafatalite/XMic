@@ -1,0 +1,242 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 148571b..5c4af04 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -16,4 +16,15 @@ rtc_shared_library("xmic_webrtc_dsp") {
+     "//api/environment:environment_factory",
+     "//common_audio:common_audio_c",
+   ]
++
++  if (rtc_enable_protobuf) {
++    defines += [ "XMIC_WEBRTC_DSP_ENABLE_NREE" ]
++    configs += [ "//third_party/tflite:tflite_config_no_undef" ]
++    deps += [
++      "//api/audio:neural_residual_echo_estimator_api",
++      "//api/audio:neural_residual_echo_estimator_creator",
++      "//third_party/tflite:tflite_builtin_op_resolver_standalone",
++      "//third_party/tflite:tflite_standalone",
++    ]
++  }
+ }
+diff --git a/include/xmic_webrtc_dsp.h b/include/xmic_webrtc_dsp.h
+index e24ed68..4f00ba2 100644
+--- a/include/xmic_webrtc_dsp.h
++++ b/include/xmic_webrtc_dsp.h
+@@ -80,6 +80,20 @@ typedef struct XmicAgc2Config {
+ XMIC_WEBRTC_DSP_API uint32_t xmic_webrtc_dsp_abi_version(void);
+ XMIC_WEBRTC_DSP_API XmicDspResult
+ xmic_webrtc_dsp_create(const XmicDspConfig *config, XmicWebRtcDsp **out_dsp);
++
++#if !defined(XMIC_WEBRTC_DSP_IMPLEMENTATION) || \
++    defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++/* Optional ABI 2 exports. Resolve dynamically when using a replacement DLL.
++ * On success the DSP owns a copy of the model and the caller may free it. */
++XMIC_WEBRTC_DSP_API XmicDspResult xmic_webrtc_dsp_create_with_nree(
++    const XmicDspConfig *config, const uint8_t *model_data, size_t model_size,
++    XmicWebRtcDsp **out_dsp);
++/* Reports use of the estimator since creation or its last reset. WebRTC can
++ * call it while the linear echo estimate warms up. */
++XMIC_WEBRTC_DSP_API uint8_t
++xmic_webrtc_dsp_nree_is_running(const XmicWebRtcDsp *dsp);
++#endif
++
+ XMIC_WEBRTC_DSP_API void xmic_webrtc_dsp_destroy(XmicWebRtcDsp *dsp);
+ XMIC_WEBRTC_DSP_API XmicDspResult xmic_webrtc_dsp_process_render(
+     XmicWebRtcDsp *dsp, const float *interleaved_samples, size_t frames,
+diff --git a/src/xmic_webrtc_dsp.cc b/src/xmic_webrtc_dsp.cc
+index 7208b74..75630df 100644
+--- a/src/xmic_webrtc_dsp.cc
++++ b/src/xmic_webrtc_dsp.cc
+@@ -1,4 +1,4 @@
+-#include "xmic_webrtc_dsp/include/xmic_webrtc_dsp.h"
++#include "modules/xmic_webrtc_dsp/include/xmic_webrtc_dsp.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -10,6 +10,7 @@
+ #include <memory>
+ #include <new>
+ #include <optional>
++#include <span>
+ 
+ #include "api/audio/audio_processing.h"
+ #include "api/audio/builtin_audio_processing_builder.h"
+@@ -19,6 +20,15 @@
+ #include "api/scoped_refptr.h"
+ #include "common_audio/vad/include/webrtc_vad.h"
+ 
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++#include <utility>
++
++#include "api/audio/neural_residual_echo_estimator.h"
++#include "api/audio/neural_residual_echo_estimator_creator.h"
++#include "third_party/tflite/src/tensorflow/lite/kernels/register.h"
++#include "third_party/tflite/src/tensorflow/lite/model_builder.h"
++#endif
++
+ namespace {
+ 
+ constexpr int kSampleRateHz = XMIC_WEBRTC_DSP_SAMPLE_RATE_HZ;
+@@ -98,9 +108,59 @@ XmicDspResult ToResult(int result) {
+                                                      : XMIC_DSP_WEBRTC_ERROR;
+ }
+ 
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++constexpr size_t kMaxNreeModelBytes = 16 * 1024 * 1024;
++
++class ObservedNeuralEstimator final : public webrtc::NeuralResidualEchoEstimator {
++ public:
++  ObservedNeuralEstimator(
++      std::unique_ptr<webrtc::NeuralResidualEchoEstimator> estimator,
++      std::atomic<bool> &estimate_observed)
++      : estimator_(std::move(estimator)), estimate_observed_(estimate_observed) {}
++
++  bool IsInitialized() override { return estimator_->IsInitialized(); }
++
++  void Estimate(const webrtc::Block &render,
++                std::span<const std::array<float, 64>> y,
++                std::span<const std::array<float, 64>> e,
++                std::span<const std::array<float, 65>> S2,
++                std::span<const std::array<float, 65>> Y2,
++                std::span<const std::array<float, 65>> E2, bool dominant_nearend,
++                std::span<std::array<float, 65>> R2,
++                std::span<std::array<float, 65>> R2_unbounded) override {
++    estimator_->Estimate(render, y, e, S2, Y2, E2, dominant_nearend, R2,
++                         R2_unbounded);
++    if (!estimate_observed_.load(std::memory_order_relaxed)) {
++      estimate_observed_.store(true, std::memory_order_relaxed);
++    }
++  }
++
++  webrtc::EchoCanceller3Config::Suppressor AdjustConfig(
++      const webrtc::EchoCanceller3Config::Suppressor &config) const override {
++    return estimator_->AdjustConfig(config);
++  }
++
++  void Reset() override {
++    estimator_->Reset();
++    estimate_observed_.store(false, std::memory_order_relaxed);
++  }
++
++ private:
++  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> estimator_;
++  std::atomic<bool> &estimate_observed_;
++};
++#endif
++
+ } // namespace
+ 
+ struct XmicWebRtcDsp {
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++  // The APM owns the estimator, which borrows the model and its backing bytes.
++  // Members are destroyed in reverse declaration order.
++  std::unique_ptr<uint8_t[]> nree_model_data;
++  std::unique_ptr<tflite::FlatBufferModel> nree_model;
++  std::atomic<bool> nree_estimate_observed{false};
++#endif
+   webrtc::scoped_refptr<webrtc::AudioProcessing> audio_processing;
+   VadInst *speech_vad = nullptr;
+   size_t render_channels = 0;
+@@ -122,12 +182,11 @@ struct XmicWebRtcAgc2 {
+   std::array<float, kFrameSamples> capture_buffer{};
+ };
+ 
+-uint32_t xmic_webrtc_dsp_abi_version(void) {
+-  return XMIC_WEBRTC_DSP_ABI_VERSION;
+-}
++namespace {
+ 
+-XmicDspResult xmic_webrtc_dsp_create(const XmicDspConfig *config,
+-                                     XmicWebRtcDsp **out_dsp) {
++XmicDspResult CreateAecDsp(const XmicDspConfig *config,
++                          std::span<const uint8_t> model_data,
++                          XmicWebRtcDsp **out_dsp) {
+   if (out_dsp == nullptr) {
+     return XMIC_DSP_INVALID_ARGUMENT;
+   }
+@@ -170,6 +229,37 @@ XmicDspResult xmic_webrtc_dsp_create(const XmicDspConfig *config,
+   if (config->aec_preset == XMIC_AEC_STRONG) {
+     builder.SetEchoDetector(webrtc::CreateEchoDetector());
+   }
++  if (!model_data.empty()) {
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++    dsp->nree_model_data.reset(new (std::nothrow) uint8_t[model_data.size()]);
++    if (!dsp->nree_model_data) {
++      return XMIC_DSP_OUT_OF_MEMORY;
++    }
++    std::copy(model_data.begin(), model_data.end(), dsp->nree_model_data.get());
++    dsp->nree_model = tflite::FlatBufferModel::VerifyAndBuildFromBuffer(
++        reinterpret_cast<const char *>(dsp->nree_model_data.get()),
++        model_data.size());
++    if (!dsp->nree_model) {
++      return XMIC_DSP_INVALID_ARGUMENT;
++    }
++
++    tflite::ops::builtin::BuiltinOpResolver resolver;
++    auto estimator = webrtc::CreateNeuralResidualEchoEstimator(
++        dsp->nree_model.get(), &resolver);
++    if (!estimator || !estimator->IsInitialized()) {
++      return XMIC_DSP_WEBRTC_ERROR;
++    }
++    std::unique_ptr<ObservedNeuralEstimator> observed(
++        new (std::nothrow) ObservedNeuralEstimator(
++            std::move(estimator), dsp->nree_estimate_observed));
++    if (!observed) {
++      return XMIC_DSP_OUT_OF_MEMORY;
++    }
++    builder.SetNeuralResidualEchoEstimator(std::move(observed));
++#else
++    return XMIC_DSP_WEBRTC_ERROR;
++#endif
++  }
+   dsp->audio_processing = builder.Build(webrtc::CreateEnvironment());
+   if (!dsp->audio_processing) {
+     return XMIC_DSP_WEBRTC_ERROR;
+@@ -187,6 +277,37 @@ XmicDspResult xmic_webrtc_dsp_create(const XmicDspConfig *config,
+   return XMIC_DSP_OK;
+ }
+ 
++} // namespace
++
++uint32_t xmic_webrtc_dsp_abi_version(void) {
++  return XMIC_WEBRTC_DSP_ABI_VERSION;
++}
++
++XmicDspResult xmic_webrtc_dsp_create(const XmicDspConfig *config,
++                                     XmicWebRtcDsp **out_dsp) {
++  return CreateAecDsp(config, {}, out_dsp);
++}
++
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++XmicDspResult xmic_webrtc_dsp_create_with_nree(
++    const XmicDspConfig *config, const uint8_t *model_data, size_t model_size,
++    XmicWebRtcDsp **out_dsp) {
++  if (model_data == nullptr || model_size == 0 ||
++      model_size > kMaxNreeModelBytes) {
++    if (out_dsp != nullptr) {
++      *out_dsp = nullptr;
++    }
++    return XMIC_DSP_INVALID_ARGUMENT;
++  }
++  return CreateAecDsp(config, {model_data, model_size}, out_dsp);
++}
++
++uint8_t xmic_webrtc_dsp_nree_is_running(const XmicWebRtcDsp *dsp) {
++  return dsp != nullptr &&
++         dsp->nree_estimate_observed.load(std::memory_order_relaxed);
++}
++#endif
++
+ void xmic_webrtc_dsp_destroy(XmicWebRtcDsp *dsp) { delete dsp; }
+ 
+ XmicDspResult xmic_webrtc_dsp_process_render(XmicWebRtcDsp *dsp,
+@@ -268,6 +389,9 @@ XmicDspResult xmic_webrtc_dsp_reset_echo_path(XmicWebRtcDsp *dsp) {
+   if (dsp == nullptr) {
+     return XMIC_DSP_INVALID_ARGUMENT;
+   }
++#if defined(XMIC_WEBRTC_DSP_ENABLE_NREE)
++  dsp->nree_estimate_observed.store(false, std::memory_order_relaxed);
++#endif
+   dsp->stream_delay_ms.store(0, std::memory_order_relaxed);
+   if (WebRtcVad_Init(dsp->speech_vad) != 0 ||
+       WebRtcVad_set_mode(dsp->speech_vad, kSpeechVadMode) != 0) {

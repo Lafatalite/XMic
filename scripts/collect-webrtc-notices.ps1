@@ -8,7 +8,9 @@ param(
     [string]$Destination,
     [Parameter(Mandatory)]
     [string]$Binary,
-    [string]$Target = "//xmic_webrtc_dsp:xmic_webrtc_dsp"
+    [string]$Target = "//xmic_webrtc_dsp:xmic_webrtc_dsp",
+    [string]$Gn = "gn.bat",
+    [string[]]$GnOptions = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -196,7 +198,7 @@ $binaryHash = (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash.
 $labels = @($Target)
 Push-Location $SourceRoot
 try {
-    $labels += & gn.bat desc $OutputRoot $Target deps --all
+    $labels += & $Gn desc $OutputRoot $Target deps --all @GnOptions
     if ($LASTEXITCODE -ne 0) { throw "Failed to read the WebRTC GN dependency graph" }
 } finally {
     Pop-Location
