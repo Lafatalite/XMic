@@ -113,6 +113,7 @@ pub struct LifecycleController {
 struct LifecycleState {
     preferences: StoredPreferences,
     pause_reasons: u8,
+    monitor_error: Option<String>,
     last_error: Option<String>,
     configuration_issue: Option<ConfigurationIssue>,
     exiting: bool,
@@ -123,6 +124,7 @@ impl LifecycleState {
         Self {
             preferences,
             pause_reasons: 0,
+            monitor_error: None,
             last_error: None,
             configuration_issue: None,
             exiting: false,
@@ -208,7 +210,11 @@ impl LifecycleController {
             start_in_tray: state.preferences.start_in_tray,
             start_engine_on_launch: state.preferences.start_engine_on_launch,
             session_available: state.session_available(),
-            last_error: state.last_error.clone(),
+            last_error: state
+                .monitor_error
+                .as_ref()
+                .or(state.last_error.as_ref())
+                .cloned(),
         }
     }
 
@@ -379,7 +385,17 @@ impl LifecycleController {
     pub fn monitor_failed(&self, engine: &EngineController, error: String) {
         let _event_order = lock_unpoisoned(&self.event_order);
         self.pause_event(PauseReason::MonitorFailed, engine);
-        self.set_error(format!("Windows lifecycle monitor 已停止：{error}"));
+        lock_unpoisoned(&self.state).monitor_error =
+            Some(format!("Windows 会话监听暂时不可用，正在重试：{error}"));
+    }
+
+    /// The listener has registered and replayed the current lock and connection states.
+    /// Other causes of pause, including suspend and logoff, remain in force.
+    pub(crate) fn monitor_restored(&self, engine: &EngineController) {
+        let _event_order = lock_unpoisoned(&self.event_order);
+        let _operation = lock_unpoisoned(&self.operation);
+        lock_unpoisoned(&self.state).monitor_error = None;
+        self.resume(PauseReason::MonitorFailed, engine);
     }
 
     pub fn shutdown(&self, engine: &EngineController) {
@@ -446,6 +462,46 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn monitor_recovery_respects_session_state_and_independent_pause_reasons() {
+        use SystemLifecycleEvent::*;
+        let engine = EngineController::with_test_idle_status_polls(0);
+        let lifecycle = LifecycleController::new(LifecyclePreferencesStore::new(PathBuf::new()));
+        lifecycle.monitor_failed(&engine, "registration failed".into());
+        lifecycle.handle_system_event(SessionConnected, &engine);
+        lifecycle.handle_system_event(SessionLocked, &engine);
+        lifecycle.monitor_restored(&engine);
+        assert!(lifecycle.status(false).last_error.is_none());
+        assert!(!engine.session_available_for_test());
+        lifecycle.handle_system_event(SessionUnlocked, &engine);
+        assert!(engine.session_available_for_test());
+
+        lifecycle.handle_system_event(SessionDisconnected, &engine);
+        lifecycle.monitor_failed(&engine, "monitor stopped".into());
+        lifecycle.handle_system_event(SessionConnected, &engine);
+        lifecycle.handle_system_event(SessionUnlocked, &engine);
+        lifecycle.refresh_engine_availability(&engine);
+        assert!(!engine.session_available_for_test());
+        assert!(!engine.notification_probe_allowed_for_test());
+        assert!(lifecycle.status(false).last_error.is_some());
+        lifecycle.monitor_restored(&engine);
+        assert!(engine.session_available_for_test());
+        assert!(engine.notification_probe_allowed_for_test());
+
+        lifecycle.handle_system_event(Suspending, &engine);
+        lifecycle.monitor_failed(&engine, "connection lost".into());
+        lifecycle.handle_system_event(SessionConnected, &engine);
+        lifecycle.handle_system_event(SessionUnlocked, &engine);
+        lifecycle.monitor_restored(&engine);
+        assert!(!engine.session_available_for_test());
+        lifecycle.handle_system_event(Resumed, &engine);
+        assert!(engine.session_available_for_test());
+        lifecycle.handle_system_event(SessionLoggedOff, &engine);
+        lifecycle.monitor_failed(&engine, "monitor stopped".into());
+        lifecycle.monitor_restored(&engine);
+        assert!(!engine.session_available_for_test());
+    }
 
     #[test]
     fn overlapping_pause_reasons_restore_availability_only_after_all_clear() {
