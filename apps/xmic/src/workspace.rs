@@ -2,7 +2,6 @@
 use gpui::{div, prelude::*, *};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -123,9 +122,11 @@ impl Numeric {
 }
 
 mod about;
+mod chrome;
 mod design;
 mod fixture_evidence;
 mod monitor_routing;
+mod motion;
 mod notice_input;
 mod notice_selection;
 mod notice_text;
@@ -133,6 +134,7 @@ mod numeric_edit;
 mod numeric_input;
 mod numeric_text;
 mod route_presentation;
+mod scope;
 mod select_popup;
 mod updates;
 mod url_input;
@@ -210,11 +212,13 @@ pub struct Workspace {
     pub snapshot: Option<ApplicationSnapshot>,
     draft: SettingsDraft<EngineSettings>,
     ui: UiPreferences,
-    pending_scroll: Option<usize>,
+    animate: bool,
+    page: usize,
     pending_control_scroll: Option<SharedString>,
     trusted_expanded: bool,
     override_warning: bool,
     scroll: ScrollHandle,
+    scroll_drag: Option<Pixels>,
     focuses: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
     control_bounds: ControlBounds,
     focus: FocusHandle,
@@ -244,7 +248,7 @@ pub struct Workspace {
     pending: Option<(u64, bool)>,
     started: Instant,
     trace: xmic_app_runtime::debug_trace::DebugTrace,
-    telemetry: VecDeque<(f32, f32, bool)>,
+    telemetry: scope::History,
     last_blocks: Option<u64>,
     dragging: Option<(Numeric, Bounds<Pixels>)>,
     notice_rows: Arc<Vec<NoticeRow>>,
@@ -261,6 +265,14 @@ pub struct Workspace {
     numbers: Vec<Numeric>,
     pub quitting: bool,
 }
+
+const MODULES: [(&str, &str); 5] = [
+    ("aec", "AEC3"),
+    ("rnnoise", "RNNoise"),
+    ("agc2", "AGC2"),
+    ("vadGate", "VAD Gate"),
+    ("limiter", "Limiter"),
+];
 
 fn processing_stage_name(stage: &str) -> &'static str {
     match stage {
@@ -438,11 +450,13 @@ impl Workspace {
             snapshot: None,
             draft: SettingsDraft::new(None),
             ui: initial_ui,
-            pending_scroll: None,
+            animate: motion::animations_enabled(),
+            page: 0,
             pending_control_scroll: None,
             trusted_expanded: false,
             override_warning: false,
             scroll: ScrollHandle::new(),
+            scroll_drag: None,
             focuses: std::cell::RefCell::new(focuses),
             control_bounds,
             focus: cx.focus_handle(),
@@ -472,7 +486,7 @@ impl Workspace {
             pending: None,
             started: Instant::now(),
             trace: Default::default(),
-            telemetry: VecDeque::new(),
+            telemetry: scope::History::default(),
             last_blocks: None,
             dragging: None,
             notice_rows: Arc::new(Vec::new()),
@@ -584,8 +598,7 @@ impl Workspace {
         if ["aec", "rnnoise", "agc2", "vadGate", "limiter"].contains(&stage) {
             self.stage = stage.into();
         }
-        self.about_visited = index == 3;
-        self.pending_scroll = Some(index);
+        self.navigate(index);
     }
     pub fn focus_root(&self, window: &mut Window) {
         self.focus.focus(window);
@@ -687,34 +700,6 @@ impl Workspace {
         }
     }
     pub fn tick(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.pending_scroll.is_none()
-            && let Some(id) = self.pending_control_scroll.take()
-            && let Some(bounds) = self.control_bounds.borrow().get(&id).copied()
-        {
-            let delta = self.scroll.bounds().origin.y + px(14.) - bounds.origin.y;
-            let target = (self.scroll.offset().y + delta)
-                .max(-self.scroll.max_offset().height)
-                .min(px(0.));
-            self.scroll.set_offset(point(px(0.), target));
-        }
-        if let Some(index) = self.pending_scroll {
-            if index == 0 {
-                self.scroll
-                    .set_offset(point(px(0.), px((14. - self.layout.page_top).min(0.))));
-                self.pending_scroll = None;
-            } else if let Some(bounds) = self.scroll.bounds_for_item(index) {
-                let target = (self.scroll.bounds().origin.y
-                    + px(14. - self.layout.section_padding - 1.)
-                    - bounds.origin.y)
-                    .max(-self.scroll.max_offset().height)
-                    .min(px(0.));
-                self.scroll.set_offset(point(px(0.), target));
-                self.pending_scroll = None;
-            }
-            if visible {
-                cx.notify();
-            }
-        }
         if self.fixture {
             #[cfg(test)]
             if let Some(snapshot) = self
@@ -724,8 +709,7 @@ impl Workspace {
             {
                 self.accept_service_snapshot(snapshot);
             }
-            if self.pending_scroll.is_none()
-                && self.scroll.max_offset().height > px(0.)
+            if self.scroll.max_offset().height > px(0.)
                 && let Some(offset) = self.fixture_scroll.take()
             {
                 self.scroll.set_offset(point(
@@ -802,18 +786,15 @@ impl Workspace {
         let m = &snapshot.engine.metrics;
         if snapshot.engine.session_active() {
             if self.last_blocks != Some(m.processed_blocks) {
-                self.telemetry.push_back((
+                self.telemetry.push((
                     m.vad_probability.unwrap_or(0.),
                     m.aec_attenuation_db.unwrap_or(0.),
                     m.vad_gate_open.unwrap_or(false),
                 ));
-                if self.telemetry.len() > 72 {
-                    self.telemetry.pop_front();
-                }
                 self.last_blocks = Some(m.processed_blocks);
             }
         } else {
-            self.telemetry.clear();
+            self.telemetry = scope::History::default();
             self.last_blocks = None;
         }
         let elapsed = self.started.elapsed().as_secs();
@@ -1057,9 +1038,14 @@ impl Workspace {
             }
             Action::OpenStage(stage) => {
                 self.stage = stage;
-                self.pending_scroll = Some(2);
+                self.navigate(2);
             }
-            Action::Stage(stage) => self.stage = stage,
+            Action::Stage(stage) => {
+                self.stage = stage;
+                self.help = None;
+                self.popup = None;
+                self.scroll.set_offset(Point::default());
+            }
             Action::Apply => {
                 self.commit_edit();
                 if let Some(settings) = &self.draft.settings {
@@ -1289,11 +1275,7 @@ impl Workspace {
                     self.set(&path, json!((value * 1000.).round() / 1000.));
                 }
             }
-            Action::Nav(index) => {
-                self.about_visited |= index == 3;
-                self.pending_scroll = Some(index);
-                self.popup = None;
-            }
+            Action::Nav(index) => self.navigate(index),
             Action::Help(id) => {
                 self.help = if self.help.as_ref() == Some(&id) {
                     None
@@ -1303,12 +1285,8 @@ impl Workspace {
             }
             Action::Slider(_) => {}
             Action::FocusRoute(id) => {
-                self.pending_scroll = Some(1);
-                self.pending_control_scroll = Some(id.clone().into());
-                self.popup = None;
-                if let Some(focus) = self.focuses.borrow().get(&SharedString::from(id)) {
-                    focus.focus(window);
-                }
+                self.navigate(1);
+                self.pending_control_scroll = Some(id.into());
             }
             Action::Refresh => self.send(ApplicationCommand::Refresh, false),
             Action::ExpandTrusted => self.trusted_expanded = !self.trusted_expanded,
@@ -1406,23 +1384,6 @@ impl Workspace {
             let value = spec.map(|s| s.stored_value(value)).unwrap_or(value);
             self.set(&path, json!(value.clamp(min, max)));
         }
-    }
-    fn eyebrow(&self, text: String, color: u32, mono: bool, line_height: f32) -> AnyElement {
-        // GPUI has no letter-spacing style; keep the historical .06em spacing explicitly.
-        div()
-            .flex()
-            .gap(px(0.66))
-            .text_size(px(11.))
-            .line_height(px(line_height))
-            .font_weight(FontWeight(700.))
-            .text_color(rgb(color))
-            .when(mono, |label| label.font_family(MONO_FONT))
-            .children(text.chars().map(|ch| {
-                div()
-                    .flex_none()
-                    .child(fixture_evidence::text(ch.to_string()))
-            }))
-            .into_any_element()
     }
     fn icon(&self, name: &str, size: f32, color: u32) -> fixture_evidence::Icon {
         fixture_evidence::icon(name, size, color)
@@ -1585,15 +1546,19 @@ impl Workspace {
         let measured = self.control_bounds.clone();
         let measured_id = id.clone();
         let evidence_id = id.clone();
-        let evidence = match &action {
-            Action::Set(path, value) => {
-                json!({"path":path,"value":value,"current":self.settings_value().pointer(path),"selected":self.settings_value().pointer(path)==Some(value)})
+        let evidence = if !self.fixture {
+            Value::Null
+        } else {
+            match &action {
+                Action::Set(path, value) => {
+                    json!({"path":path,"value":value,"current":self.settings_value().pointer(path),"selected":self.settings_value().pointer(path)==Some(value)})
+                }
+                Action::Select(path) | Action::Edit(path) | Action::Slider(path) => {
+                    json!({"path":path,"current":self.settings_value().pointer(path)})
+                }
+                Action::Stage(stage) => json!({"stage":stage,"selected":self.stage==*stage}),
+                _ => Value::Null,
             }
-            Action::Select(path) | Action::Edit(path) | Action::Slider(path) => {
-                json!({"path":path,"current":self.settings_value().pointer(path)})
-            }
-            Action::Stage(stage) => json!({"stage":stage,"selected":self.stage==*stage}),
-            _ => Value::Null,
         };
         let mouse_focus = focus.clone();
         let mouse_action = action.clone();
@@ -1659,10 +1624,10 @@ impl Workspace {
                         spread_radius: px(2.),
                     },
                     BoxShadow {
-                        color: rgb(p.accent).into(),
+                        color: rgba((p.accent << 8) | 0x99).into(),
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
-                        spread_radius: px(4.),
+                        spread_radius: px(3.),
                     },
                 ])
             })
@@ -1714,26 +1679,7 @@ impl Workspace {
                 .items_center()
                 .gap(px(8.))
                 .text_color(rgb(p.secondary))
-                .child(
-                    div()
-                        .relative()
-                        .flex_none()
-                        .w(px(31.))
-                        .h(px(17.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(rgb(if checked { p.accent } else { p.line_strong }))
-                        .bg(rgb(if checked { p.switch_on } else { p.raised }))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(if checked { 16. } else { 2. }))
-                                .top(px(2.))
-                                .size(px(11.))
-                                .rounded_full()
-                                .bg(rgb(if checked { 0xffffff } else { p.muted })),
-                        ),
-                )
+                .child(self.switch_track(checked, p))
                 .child(
                     label
                         .as_ref()
@@ -1768,7 +1714,7 @@ impl Workspace {
             .h(px(if icon_only { 29. } else { 34. }))
             .flex_none()
             .px(px(if icon_only { 0. } else { 12. }))
-            .rounded(px(7.))
+            .rounded(px(9.))
             .border_1()
             .border_color(rgb(if accent { p.accent } else { p.line_strong }))
             .bg(rgb(if accent {
@@ -1891,7 +1837,6 @@ impl Workspace {
             .unwrap_or_else(|| self.tr("status.endpointUnavailable"));
         let open = self.popup.as_deref() == Some(path);
         let capture_endpoint = path == "/captureEndpointId";
-        let dark_capture_popup = capture_endpoint && p.dark;
         let disabled = self.action_disabled(&Action::Select(path.into()));
         let invalid = match self.configuration_issue() {
             Some(xmic_engine_protocol::ConfigurationIssue::PhysicalCaptureRequired { .. }) => {
@@ -1948,17 +1893,15 @@ impl Workspace {
             .gap(px(6.))
             .child(
                 div()
-                    // Match the measured vertical center of the legacy 36px select caption.
-                    .relative()
-                    .top(px(2.))
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .child(fixture_evidence::text(text.clone())),
             )
-            .child(self.icon("chevron-down", 15., p.muted))
+            .child(self.icon("chevron-down", 15., p.muted).when(open, |icon| {
+                icon.with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
+            }))
             .when(capture_endpoint && open, |trigger| {
-                // The legacy select has a 2px outline, 2px outside its 1px border.
                 trigger.focus(|style| style.shadow_none()).child(
                     div()
                         .absolute()
@@ -2052,16 +1995,9 @@ impl Workspace {
                 .occlude()
                 .bg(rgb(p.raised))
                 .border_1()
-                // The original dark endpoint list has square, unshadowed popup chrome.
-                .when(dark_capture_popup, |popup| {
-                    popup.border_color(rgb(0x616161))
-                })
-                .when(!dark_capture_popup, |popup| {
-                    popup
-                        .border_color(rgb(p.line_strong))
-                        .rounded(px(7.))
-                        .shadow(vec![p.popover_shadow()])
-                })
+                .border_color(rgb(p.line_strong))
+                .rounded(px(10.))
+                .shadow(vec![p.popover_shadow()])
                 .flex()
                 .flex_col()
                 .children(options.into_iter().enumerate().map(|(i, (value, label))| {
@@ -2081,13 +2017,9 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .when(highlighted, |row| {
-                            if dark_capture_popup {
-                                row.bg(rgb(0xc3c3c3)).text_color(rgb(0x101010))
-                            } else {
-                                row.bg(rgb(p.strong))
-                            }
+                            row.bg(rgba(p.nav_active_bg)).text_color(rgb(p.accent))
                         })
-                        .when(enabled && !(dark_capture_popup && highlighted), |row| {
+                        .when(enabled && !highlighted, |row| {
                             row.hover(|style| style.bg(rgb(p.strong)))
                         })
                         .child(
@@ -2523,670 +2455,35 @@ impl Workspace {
         }
     }
 
-    fn navigation_label(&self, label: &str, width: f32, cx: &Context<Self>) -> SharedString {
-        let style = TextStyle {
-            font_family: UI_FONT.into(),
-            font_size: px(13.).into(),
-            font_weight: FontWeight(620.),
-            ..Default::default()
-        };
-        let mut runs = vec![style.to_run(label.len())];
-        // Resolve the fixed navigation width before GPUI caches a nowrap text measurement.
-        cx.text_system()
-            .line_wrapper(style.font(), px(13.))
-            .truncate_line(
-                SharedString::from(label.to_owned()),
-                px(width),
-                "…",
-                &mut runs,
-            )
-    }
-    fn sidebar(&self, active_index: usize, p: Palette, cx: &Context<Self>) -> Div {
-        let l = self.layout;
-        let side_padding = if l.compact {
-            7.
-        } else if l.sidebar_width == 172. {
-            10.
-        } else {
-            12.
-        };
-        let mut sidebar = div()
-            .w(px(l.sidebar_width))
-            .h_full()
-            .flex_none()
-            .bg(rgb(p.sidebar))
-            .border_r_1()
-            .border_color(rgb(p.line))
-            .px(px(side_padding))
-            .pt(px(if l.short || l.compact {
-                10.
-            } else if l.sidebar_width == 172. {
-                12.
-            } else {
-                16.
-            }))
-            .pb(px(if l.short || l.compact {
-                8.
-            } else if l.sidebar_width == 172. {
-                10.
-            } else {
-                12.
-            }))
-            .flex()
-            .flex_col();
-        let mut brand = div()
-            .min_h(px(if l.short { 34. } else { 42. }))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.));
-        if !l.compact {
-            brand = brand.px(px(7.));
-        } else {
-            brand = brand.justify_center();
-        }
-        brand = brand.child(
-            div()
-                .size(px(36.))
-                .flex_none()
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgb(p.accent))
-                .bg(rgb(p.accent))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(self.icon("brand-audio-waveform", 22., p.accent_ink)),
-        );
-        if !l.compact {
-            brand = brand.child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight(740.))
-                            .child(fixture_evidence::text("XMic")),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .border_1()
-                            .border_color(rgb(p.line_strong))
-                            .rounded(px(4.))
-                            .bg(rgb(p.surface))
-                            .font_family(MONO_FONT)
-                            .text_size(px(10.5))
-                            .line_height(px(14.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(format!(
-                                "v{}",
-                                env!("CARGO_PKG_VERSION")
-                            ))),
-                    ),
-            );
-        }
-        sidebar = sidebar.child(fixture_evidence::anchor("brand", brand));
-        let mut nav = div()
-            .mt(px(if l.short {
-                8.
-            } else if l.compact {
-                14.
-            } else {
-                20.
-            }))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(if l.short {
-                2.
-            } else if l.compact {
-                4.
-            } else {
-                5.
-            }));
-        if !l.compact {
-            nav = nav.child(
-                div()
-                    .px(px(9.))
-                    .pb(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .font_weight(FontWeight(700.))
-                    .text_color(rgb(p.muted))
-                    .child(self.eyebrow(
-                        self.tr("navigation.workspace").to_uppercase(),
-                        p.muted,
-                        false,
-                        15.,
-                    )),
-            );
-        }
-        for (index, (name, icon)) in [
-            ("monitor", "layout-dashboard"),
-            ("routing", "route"),
-            ("processing", "sliders-horizontal"),
-            ("about", "info"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = active_index == index;
-            let label = self.tr(&format!("navigation.{name}"));
-            let mut button = self
-                .control(format!("nav-{index}"), Action::Nav(index), p, cx)
-                .relative()
-                .flex_none()
-                .h(px(if l.short {
-                    32.
-                } else if l.compact {
-                    38.
+    fn module_icon(&self, stage: &str, p: Palette) -> Div {
+        let color = match stage {
+            "rnnoise" => p.cyan,
+            "agc2" => p.amber,
+            "vadGate" => {
+                if p.dark {
+                    0x82bbff
                 } else {
-                    40.
-                }))
-                .border_1()
-                .border_color(if selected {
-                    rgba(p.nav_active_border)
-                } else {
-                    rgba(0)
-                })
-                .rounded(px(7.))
-                .bg(if selected {
-                    rgba(p.nav_active_bg)
-                } else {
-                    rgba(0)
-                })
-                .text_color(rgb(if selected { p.text } else { p.muted }))
-                .font_weight(FontWeight(620.))
-                .flex()
-                .items_center()
-                .gap(px(if l.sidebar_width == 172. { 6. } else { 8. }));
-            if l.compact {
-                button = button.w(px(44.)).mx_auto().justify_center();
-            } else {
-                button = button.px(px(if l.sidebar_width == 172. { 8. } else { 10. }));
-            }
-            if !selected {
-                button = button.hover(|style| style.bg(rgb(p.raised)).text_color(rgb(p.secondary)));
-            }
-            button = button.child(
-                div()
-                    .w(px(if l.compact {
-                        22.
-                    } else if l.sidebar_width == 172. {
-                        20.
-                    } else {
-                        22.
-                    }))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.icon(icon, 17., if selected { p.accent } else { p.muted })),
-            );
-            if !l.compact {
-                button = button
-                    .child(
-                        div()
-                            .w(px(if l.sidebar_width == 172. { 89. } else { 113. }))
-                            .flex_none()
-                            .truncate()
-                            .child(fixture_evidence::text(self.navigation_label(
-                                &label,
-                                if l.sidebar_width == 172. { 89. } else { 113. },
-                                cx,
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .w(px(if l.sidebar_width == 172. { 12. } else { 14. }))
-                            .flex_none()
-                            .child(self.icon("chevron-right", 14., p.muted).opacity(0.55)),
-                    );
-            }
-            if selected {
-                button = button.child(
-                    div()
-                        .absolute()
-                        .left(px(if l.compact { -9. } else { -12. }))
-                        .top(px(if l.short { 4. } else { 8. }))
-                        .w(px(3.))
-                        .h(px(22.))
-                        .rounded_r(px(2.))
-                        .bg(rgb(p.accent)),
-                );
-            }
-            if index == 3 && self.available_update().is_some() {
-                button = button.child(fixture_evidence::anchor(
-                    "update-red-dot",
-                    div()
-                        .absolute()
-                        .right(px(if l.compact { 5. } else { 8. }))
-                        .top(px(5.))
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(rgb(p.danger)),
-                ));
-            }
-            nav = nav.child(button.tooltip(move |_, cx| {
-                cx.new(|_| HelpTooltip {
-                    text: label.clone().into(),
-                    p,
-                })
-                .into()
-            }));
-        }
-        sidebar = sidebar
-            .child(fixture_evidence::anchor("navigation", nav))
-            .child(div().flex_1().min_h(px(if l.short { 4. } else { 12. })));
-        if let Some(s) = &self.snapshot {
-            let active = matches!(
-                s.engine.state,
-                EngineState::Processing | EngineState::Degraded
-            );
-            let vad = if active {
-                s.engine
-                    .metrics
-                    .vad_probability
-                    .map(|v| format!("{:.0}%", v * 100.))
-                    .unwrap_or_else(|| "--".into())
-            } else {
-                "--".into()
-            };
-            let mut meters = div()
-                .flex_none()
-                .mb(px(if l.short { 5. } else { 8. }))
-                .px(px(if l.compact {
-                    6.
-                } else if l.short {
-                    7.
-                } else {
-                    10.
-                }))
-                .py(px(if l.compact {
-                    6.
-                } else if l.short {
-                    5.
-                } else {
-                    8.
-                }))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgb(p.line))
-                .bg(rgb(p.surface))
-                .flex()
-                .flex_col()
-                .gap(px(if l.compact {
-                    4.
-                } else if l.short {
-                    3.
-                } else {
-                    5.
-                }))
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .line_height(px(12.));
-            if l.compact {
-                meters = meters.w(px(48.)).mx_auto();
-            }
-            let mut head = div().flex().items_center().justify_between().h(px(12.));
-            if !l.compact {
-                head = head.child(
-                    div()
-                        .text_color(rgb(p.muted))
-                        .child(fixture_evidence::text(self.tr("common.liveIoMeter"))),
-                );
-            } else {
-                head = head.justify_center();
-            }
-            meters = meters.child(
-                head.child(
-                    div()
-                        .font_weight(FontWeight(700.))
-                        .text_color(rgb(p.accent))
-                        .child(vad),
-                ),
-            );
-            for (key, peak, color) in [
-                (
-                    "common.inputShort",
-                    s.engine.metrics.input_peak_dbfs,
-                    p.accent,
-                ),
-                (
-                    "common.outputShort",
-                    s.engine.metrics.output_peak_dbfs,
-                    p.cyan,
-                ),
-            ] {
-                let fill = xmic_app_runtime::ui_model::meter_fill_percent(peak, active) / 100.;
-                let mut row =
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(if l.compact { 5. } else { 15. }));
-                if !l.compact {
-                    row = row.child(
-                        div()
-                            .w(px(26.))
-                            .flex_none()
-                            .text_color(rgb(p.secondary))
-                            .child(fixture_evidence::text(self.tr(key))),
-                    );
+                    0x3671cf
                 }
-                row = row.child(
-                    div()
-                        .h(px(5.))
-                        .flex_1()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(rgb(p.line))
-                        .bg(rgb(p.bg))
-                        .overflow_hidden()
-                        .child(div().h_full().w(relative(fill)).bg(rgb(color))),
-                );
-                if !l.compact {
-                    row = row.child(
-                        div()
-                            .w(px(44.))
-                            .flex_none()
-                            .text_right()
-                            .text_color(rgb(p.secondary))
-                            .child(if active {
-                                peak.map(|v| format!("{v:.1}"))
-                                    .unwrap_or_else(|| "--".into())
-                            } else {
-                                "--".into()
-                            }),
-                    );
-                }
-                meters = meters.child(row);
             }
-            sidebar = sidebar.child(fixture_evidence::anchor("live-meters", meters));
-        }
-        let engine = self.snapshot.as_ref().map(|s| &s.engine);
-        let state = engine.map(|e| e.state).unwrap_or(EngineState::Off);
-        let desired = engine.is_some_and(|e| e.desired_enabled);
-        let state_color = match state {
-            EngineState::Processing => p.accent,
-            EngineState::Degraded => p.amber,
-            EngineState::Blocked => p.danger,
-            _ => p.muted,
-        };
-        let mut engine_box = div()
-            .flex_none()
-            .p(px(if l.compact || l.short { 6. } else { 10. }))
-            .border_1()
-            .border_color(rgb(p.line))
-            .rounded(px(9.))
-            .bg(rgb(p.surface))
-            .flex()
-            .flex_col();
-        if l.compact {
-            engine_box = engine_box.w(px(48.)).mx_auto();
-        }
-        let mut status = div().flex().items_center().gap(px(9.));
-        if l.compact {
-            status = status.justify_center();
-        }
-        status = status.child(
-            div()
-                .size(px(29.))
-                .flex_none()
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(if state_color == p.muted {
-                    p.line_strong
+            "limiter" => {
+                if p.dark {
+                    0xff99bd
                 } else {
-                    state_color
-                }))
-                .bg(rgb(p.bg))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(self.icon("activity", 15., state_color)),
-        );
-        if !l.compact {
-            let state_label = self.tr(&format!(
-                "engineStates.{}",
-                serde_json::to_value(state).unwrap().as_str().unwrap()
-            ));
-            status = status.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .line_height(px(15.))
-                            .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(self.tr("status.title"))),
-                    )
-                    .child(
-                        div()
-                            .font_family(heading_font(&state_label))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(660.))
-                            .truncate()
-                            .child(fixture_evidence::text(state_label)),
-                    ),
-            );
-        }
-        engine_box = engine_box.child(status);
-        let disabled = self.action_disabled(&Action::Toggle);
-        let power_label = if desired {
-            self.tr("common.stop")
-        } else {
-            self.tr("common.start")
+                    0xc04778
+                }
+            }
+            _ => p.accent,
         };
-        let mut power = self
-            .control("power", Action::Toggle, p, cx)
-            .mt(px(if l.short {
-                5.
-            } else if l.compact {
-                6.
-            } else {
-                9.
-            }))
-            .h(px(if l.short {
-                26.
-            } else if l.compact {
-                30.
-            } else {
-                34.
-            }))
+        div()
+            .size(px(34.))
             .flex_none()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgb(if desired {
-                p.danger_button_border
-            } else {
-                p.accent
-            }))
-            .bg(rgb(if desired {
-                p.danger_button_surface
-            } else {
-                p.accent
-            }))
-            .text_color(rgb(if desired {
-                p.danger_button_text
-            } else {
-                p.accent_ink
-            }))
-            .font_weight(FontWeight(700.))
+            .rounded(px(11.))
+            .bg(rgba((color << 8) | 0x1c))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(7.))
-            .child(self.icon(
-                if desired { "square" } else { "play" },
-                if desired { 15. } else { 16. },
-                if desired {
-                    p.danger_button_text
-                } else {
-                    p.accent_ink
-                },
-            ));
-        if l.compact {
-            power = power.w(px(34.));
-        } else {
-            power = power.child(fixture_evidence::text(power_label.clone()));
-        }
-        if !disabled {
-            power = power.hover(move |style| {
-                style
-                    .border_color(rgb(if desired {
-                        p.danger_button_hover_border
-                    } else {
-                        p.accent_strong
-                    }))
-                    .bg(rgb(if desired {
-                        p.danger_button_hover_surface
-                    } else {
-                        p.accent_strong
-                    }))
-                    .text_color(rgb(if desired {
-                        p.danger_button_hover_text
-                    } else {
-                        p.accent_ink
-                    }))
-            });
-        }
-        sidebar = sidebar.child(engine_box.child(power.tooltip(move |_, cx| {
-            cx.new(|_| HelpTooltip {
-                text: power_label.clone().into(),
-                p,
-            })
-            .into()
-        })));
-        for theme_group in [true, false] {
-            let mut group = div()
-                .flex_none()
-                .mx(px(2.))
-                .mt(px(if l.compact {
-                    6.
-                } else if l.short {
-                    5.
-                } else {
-                    8.
-                }))
-                .p(px(if l.short { 2. } else { 3. }))
-                .border_1()
-                .border_color(rgb(p.line))
-                .rounded(px(7.))
-                .bg(rgb(p.bg))
-                .flex()
-                .items_center()
-                .gap(px(2.));
-            if l.compact {
-                group = group.w(px(48.)).mx_auto().flex_col();
-            } else {
-                group = group.h(px(if l.short { 26. } else { 32. })).child(
-                    div()
-                        .w(px(if theme_group { 20. } else { 22. }))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .child(self.icon(
-                            if theme_group { "sun-moon" } else { "languages" },
-                            if theme_group { 14. } else { 15. },
-                            p.muted,
-                        )),
-                );
-            }
-            let options: Vec<(&str, String, Action, bool)> = if theme_group {
-                [
-                    ("system", ThemePreference::System, "common.themeSystem"),
-                    ("light", ThemePreference::Light, "common.themeLight"),
-                    ("dark", ThemePreference::Dark, "common.themeDark"),
-                ]
-                .into_iter()
-                .map(|(id, theme, key)| {
-                    (
-                        id,
-                        self.tr(key),
-                        Action::Ui(UiPreferences { theme, ..self.ui }),
-                        self.ui.theme == theme,
-                    )
-                })
-                .collect()
-            } else {
-                [
-                    ("zh-CN", Language::Chinese, "中文"),
-                    ("en", Language::English, "EN"),
-                ]
-                .into_iter()
-                .map(|(id, language, label)| {
-                    (
-                        id,
-                        label.into(),
-                        Action::Ui(UiPreferences {
-                            language,
-                            ..self.ui
-                        }),
-                        self.ui.language == language,
-                    )
-                })
-                .collect()
-            };
-            for (id, label, action, selected) in options {
-                let mut button = self
-                    .control(
-                        format!("{}-{id}", if theme_group { "theme" } else { "language" }),
-                        action,
-                        p,
-                        cx,
-                    )
-                    .min_w_0()
-                    .h(px(if l.compact {
-                        if theme_group { 18. } else { 19. }
-                    } else if l.short {
-                        20.
-                    } else {
-                        24.
-                    }))
-                    .rounded(px(7.))
-                    .text_size(px(11.))
-                    .line_height(px(14.))
-                    .font_weight(FontWeight(700.))
-                    .text_color(rgb(if selected { p.text } else { p.muted }))
-                    .bg(if selected { rgb(p.strong) } else { rgb(p.bg) })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(fixture_evidence::text(label));
-                if l.compact {
-                    button = button.w(px(40.)).flex_none();
-                } else {
-                    button = button.flex_1();
-                }
-                if self.pending.is_none() {
-                    button = button.hover(|style| style.bg(rgb(p.raised)).text_color(rgb(p.text)));
-                }
-                group = group.child(button);
-            }
-            sidebar = sidebar.child(fixture_evidence::anchor(
-                if theme_group {
-                    "theme-group"
-                } else {
-                    "language-group"
-                },
-                group,
-            ));
-        }
-        fixture_evidence::anchor("sidebar", sidebar)
+            .child(self.icon(processing_stage_icon(stage), 18., color))
     }
     fn segments(
         &self,
@@ -3195,9 +2492,43 @@ impl Workspace {
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let count = choices.len();
+        let count = choices.len() as f32;
+        let selected = choices.iter().position(|(_, _, selected)| *selected);
+        let animate = self.animate;
         div()
+            .id(SharedString::from(format!("segments-{id}")))
+            .relative()
             .flex()
+            .gap(px(4.))
+            .rounded(px(11.))
+            .p(px(4.))
+            .bg(rgb(p.bg))
+            .when_some(selected, |row, selected| {
+                row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            let position = motion::transition(
+                                "selected",
+                                selected as f32,
+                                animate,
+                                window,
+                                cx,
+                            );
+                            let step = (bounds.size.width + px(4.)) / count;
+                            let selection = Bounds::new(
+                                bounds.origin + point(step * position, px(0.)),
+                                size(step - px(4.), bounds.size.height),
+                            );
+                            window.paint_quad(
+                                fill(selection, rgba(p.nav_active_bg)).corner_radii(px(8.)),
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset(px(4.)),
+                )
+            })
             .children(
                 choices
                     .into_iter()
@@ -3207,188 +2538,149 @@ impl Workspace {
                         self.control(format!("{id}-{index}"), action, p, cx)
                             .flex_1()
                             .min_w_0()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .border_1()
-                            .border_color(rgb(if selected { p.accent } else { p.line_strong }))
-                            .bg(rgb(if selected { p.accent } else { p.raised }))
-                            .text_color(rgb(if selected { p.accent_ink } else { p.muted }))
+                            .min_h(px(34.))
+                            .px(px(6.))
+                            .rounded(px(8.))
+                            .text_color(rgb(if selected { p.accent } else { p.secondary }))
                             .font_weight(FontWeight(650.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(index > 0, |button| button.ml(px(-1.)))
-                            .when(index == 0, |button| button.rounded_l(px(7.)))
-                            .when(index + 1 == count, |button| button.rounded_r(px(7.)))
-                            .when(!disabled, |button| {
-                                button.hover(move |style| {
-                                    style
-                                        .border_color(rgb(p.accent_border))
-                                        .bg(rgb(if selected { p.accent_strong } else { p.strong }))
-                                })
+                            .when(!disabled && !selected, |button| {
+                                button.hover(|style| style.bg(rgb(p.strong)))
                             })
                             .child(fixture_evidence::text(label))
                     }),
             )
             .into_any_element()
     }
+
     fn stage_tabs(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
-        let stages = [
-            ("aec", "AEC3", "waves"),
-            ("rnnoise", "RNNoise", "audio-lines"),
-            ("agc2", "AGC2", "gauge"),
-            ("vadGate", "VAD Gate", "mic-2"),
-            ("limiter", "Limiter", "shield-check"),
-        ];
         let settings = self.settings_value();
+        let horizontal = self.layout.medium_content();
+        let current = MODULES
+            .iter()
+            .position(|(key, _)| self.stage == *key)
+            .unwrap_or_default();
+        let animate = self.animate;
         let mut tabs = div()
             .relative()
-            .child(fixture_evidence::marker("processing-tabs"))
-            .w_full()
-            .grid()
-            .grid_cols(5)
+            .flex_none()
+            .flex()
+            .gap(px(6.))
+            .p(px(7.))
+            .rounded(px(17.))
             .border_1()
             .border_color(rgb(p.line))
-            .rounded(px(12.))
             .bg(rgb(p.surface))
-            .overflow_hidden();
-        for (index, (id, label, icon)) in stages.iter().enumerate() {
-            let selected = self.stage == *id;
-            let enabled = *id == "limiter" || settings["dsp"][*id]["enabled"] == true;
-            let mut tab = self
-                .control(format!("stage-{id}"), Action::Stage((*id).into()), p, cx)
+            .shadow(vec![p.surface_shadow()])
+            .when(horizontal, |tabs| tabs.w_full())
+            .when(!horizontal, |tabs| tabs.w(px(230.)).flex_col())
+            .child(fixture_evidence::marker("processing-tabs"))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let position = motion::transition(
+                            "stage-highlight",
+                            current as f32,
+                            animate,
+                            window,
+                            cx,
+                        );
+                        let rect = if horizontal {
+                            let step = (bounds.size.width + px(6.)) / MODULES.len() as f32;
+                            Bounds::new(
+                                bounds.origin + point(step * position, px(0.)),
+                                size(step - px(6.), bounds.size.height),
+                            )
+                        } else {
+                            Bounds::new(
+                                bounds.origin + point(px(0.), px(68. * position)),
+                                size(bounds.size.width, px(62.)),
+                            )
+                        };
+                        window.paint_quad(fill(rect, rgba(p.nav_active_bg)).corner_radii(px(12.)));
+                    },
+                )
+                .absolute()
+                .inset(px(7.)),
+            );
+        for (index, (id, label)) in MODULES.into_iter().enumerate() {
+            let selected = self.stage == id;
+            let enabled = id == "limiter" || settings["dsp"][id]["enabled"] == true;
+            let copy = processing_stage_copy_key(id);
+            let tab = self
+                .control(format!("stage-{id}"), Action::Stage(id.into()), p, cx)
                 .relative()
-                .flex_1()
                 .min_w_0()
-                .min_h(px(if self.layout.medium_content() {
-                    50.
-                } else {
-                    64.
-                }))
-                .px(px(if self.layout.narrow_content() {
-                    4.
-                } else if self.layout.medium_content() {
-                    8.
-                } else {
-                    10.
-                }))
-                .py(px(if self.layout.narrow_content() {
-                    6.
-                } else if self.layout.medium_content() {
-                    7.
-                } else {
-                    9.
-                }))
-                .bg(rgb(if selected { p.strong } else { p.surface }))
-                .text_color(rgb(if selected { p.text } else { p.muted }))
+                .rounded(px(12.))
                 .flex()
                 .items_center()
-                .gap(px(if self.layout.narrow_content() {
-                    3.
-                } else if self.layout.medium_content() {
-                    6.
-                } else {
-                    7.
-                }))
-                .when(index > 0, |tab| tab.border_l_1().border_color(rgb(p.line)))
-                .when(index == 0, |tab| tab.rounded_l(px(11.)))
-                .when(index == 4, |tab| tab.rounded_r(px(11.)))
-                .when(self.layout.narrow_content(), |tab| {
-                    tab.flex_col().justify_center()
-                })
-                .when(!selected, |tab| {
-                    tab.hover(|style| style.bg(rgb(p.raised)).text_color(rgb(p.secondary)))
-                })
+                .px(px(if horizontal { 6. } else { 11. }))
+                .gap(px(if horizontal { 6. } else { 10. }))
+                .when(horizontal, |tab| tab.flex_1().h(px(45.)).justify_center())
+                .when(!horizontal, |tab| tab.h(px(62.)))
+                .when(!selected, |tab| tab.hover(|s| s.bg(rgb(p.raised))))
                 .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
                     let next = match event.keystroke.key.as_str() {
-                        "left" => (index + 4) % 5,
-                        "right" => (index + 1) % 5,
+                        "left" | "up" => (index + MODULES.len() - 1) % MODULES.len(),
+                        "right" | "down" => (index + 1) % MODULES.len(),
                         "home" => 0,
-                        "end" => 4,
+                        "end" => MODULES.len() - 1,
                         _ => return,
                     };
-                    s.act(Action::Stage(stages[next].0.into()), w, cx);
+                    let stage = MODULES[next].0;
+                    s.act(Action::Stage(stage.into()), w, cx);
                     if let Some(focus) = s
                         .focuses
                         .borrow()
-                        .get(&SharedString::from(format!("stage-{}", stages[next].0)))
+                        .get(&SharedString::from(format!("stage-{stage}")))
                     {
                         focus.focus(w);
                     }
                     cx.stop_propagation();
-                }));
-            if !self.layout.medium_content() {
-                tab = tab.child(
-                    div()
-                        .text_color(rgb(p.muted))
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.))
-                        .opacity(0.7)
-                        .child(fixture_evidence::text(format!("{:02}", index + 1))),
-                );
-            }
-            tab = tab.child(
-                div()
-                    .w(px(
-                        if self.layout.medium_content() && !self.layout.narrow_content() {
-                            20.
-                        } else {
-                            22.
-                        },
+                }))
+                .when(!horizontal, |tab| tab.child(self.module_icon(id, p)))
+                .when(horizontal, |tab| {
+                    tab.child(self.icon(
+                        processing_stage_icon(id),
+                        16.,
+                        if selected { p.accent } else { p.muted },
                     ))
-                    .h(px(22.))
-                    .flex_none()
-                    // The 22px icon box overflows the source's 20px medium grid track.
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(self.icon(icon, 17., if enabled { p.accent } else { p.muted })),
-                    ),
-            );
-            let mut copy = div().min_w_0().flex().flex_col().gap(px(1.)).child(
-                div()
-                    .truncate()
-                    .text_size(px(13.))
-                    .line_height(px(17.))
-                    .font_weight(FontWeight(660.))
-                    .child(fixture_evidence::text(*label)),
-            );
-            if !self.layout.medium_content() {
-                let key = if *id == "vadGate" { "vad" } else { id };
-                copy = copy.child(
+                })
+                .child(
                     div()
-                        .truncate()
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .text_color(rgb(p.muted))
-                        .child(fixture_evidence::text(
-                            self.tr(&format!("dsp.{key}Subtitle")),
-                        )),
-                );
-            }
-            tab = tab.child(copy).child(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(rgb(if enabled { p.accent } else { p.line_strong })),
-            );
-            if selected {
-                tab = tab.child(
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(!horizontal, |text| text.flex_1())
+                        .child(
+                            div()
+                                .font_weight(FontWeight(650.))
+                                .text_color(rgb(if selected { p.accent } else { p.text }))
+                                .child(fixture_evidence::text(label)),
+                        )
+                        .when(!horizontal, |text| {
+                            text.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(p.muted))
+                                    .child(fixture_evidence::text(
+                                        self.tr(&format!("dsp.{copy}Subtitle")),
+                                    )),
+                            )
+                        }),
+                )
+                .child(
                     div()
-                        .absolute()
-                        .left(px(8.))
-                        .right(px(8.))
-                        .bottom_0()
-                        .h(px(2.))
-                        .bg(rgb(p.accent)),
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(if enabled { p.cyan } else { p.line_strong })),
                 );
-            }
             tabs = tabs.child(tab);
         }
         tabs.into_any_element()
@@ -3513,9 +2805,9 @@ impl Workspace {
     }
 
     fn processing_diagnostics_grid(&self, cells: Vec<Div>, p: Palette) -> Div {
-        let columns = if self.layout.narrow_content() {
+        let columns = if self.layout.editor_width() <= 740. {
             2
-        } else if self.layout.medium_content() {
+        } else if self.layout.editor_width() <= 900. {
             3
         } else {
             4
@@ -3770,11 +3062,6 @@ impl Workspace {
 
     fn processing_page(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
         let stage = self.stage.as_str();
-        let stage_index = ["aec", "rnnoise", "agc2", "vadGate", "limiter"]
-            .iter()
-            .position(|candidate| *candidate == stage)
-            .map(|index| index + 1)
-            .unwrap_or(1);
         let copy_key = processing_stage_copy_key(stage);
         let master = if stage == "limiter" {
             div()
@@ -3795,95 +3082,35 @@ impl Workspace {
                 cx,
             )
         };
-        let mut heading = div()
-            .min_h(px(70.))
-            .px(px(16.))
-            .py(px(12.))
+        let heading = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(10.))
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(19.))
             .border_b_1()
             .border_color(rgb(p.line))
+            .child(self.module_icon(stage, p))
             .child(
                 div()
-                    .w(px(if self.layout.narrow_content() {
-                        26.
-                    } else {
-                        32.
-                    }))
-                    .flex_none()
-                    .font_family(MONO_FONT)
-                    .text_size(px(13.))
-                    .font_weight(FontWeight(700.))
-                    .text_color(rgb(p.muted))
-                    .child(fixture_evidence::text(format!("{stage_index:02}"))),
-            )
-            .child(
-                div()
-                    .size(px(if self.layout.narrow_content() {
-                        34.
-                    } else {
-                        36.
-                    }))
-                    .flex_none()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(p.line_strong))
-                    .bg(rgb(p.bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.icon(processing_stage_icon(stage), 19., p.accent)),
-            )
-            .child(
-                div()
-                    .min_w_0()
                     .flex_1()
                     .flex()
                     .flex_col()
+                    .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(
-                                self.tr("views.processing.editorLabel").to_uppercase(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mt(px(1.))
-                            .text_size(px(17.))
-                            .line_height(px(21.))
+                            .text_size(px(21.))
+                            .line_height(px(26.))
                             .font_weight(FontWeight(700.))
                             .child(fixture_evidence::text(processing_stage_name(stage))),
                     )
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(
-                                self.tr(&format!("dsp.{copy_key}Subtitle")),
-                            )),
-                    ),
-            );
-        let mut master_wrap = div().min_w_0().child(master);
-        if self.layout.narrow_content() {
-            master_wrap = master_wrap
-                .w_full()
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(rgb(p.line));
-        } else {
-            master_wrap = master_wrap.flex_none();
-        }
-        heading = heading.child(master_wrap);
-
-        heading = fixture_evidence::anchor("processing-editor-heading", heading);
-        let mut body = div().p(px(16.)).flex().flex_col();
+                    .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(
+                        fixture_evidence::text(self.tr(&format!("dsp.{copy_key}Subtitle"))),
+                    )),
+            )
+            .child(master);
+        let heading = fixture_evidence::anchor("processing-editor-heading", heading);
+        let mut body = div().p(px(22.)).flex().flex_col();
         if stage == "aec" {
             let selected = self.settings_value()["dsp"]["aec"]["preset"]
                 .as_str()
@@ -3921,13 +3148,11 @@ impl Workspace {
                 ))
                 .child(preset);
             let high_pass = div()
-                .min_h(px(36.))
-                .px(px(11.))
-                .py(px(8.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(rgb(p.line))
-                .bg(rgb(p.bg))
+                .min_h(px(48.))
+                .px(px(15.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(rgb(p.raised))
                 .flex()
                 .items_center()
                 .child(self.toggle(
@@ -3936,24 +3161,12 @@ impl Workspace {
                     p,
                     cx,
                 ));
-            let control_grid = if self.layout.narrow_content() {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.))
-                    .child(preset_field)
-                    .child(high_pass)
-            } else {
-                let inner_width = (self.layout.content_width - 2. - 32.).max(0.);
-                let available = (inner_width - 18.).max(0.);
-                let preset_width = available * 1.15 / 2.;
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(px(18.))
-                    .child(preset_field.w(px(preset_width)).flex_none())
-                    .child(high_pass.flex_1())
-            };
+            let control_grid = div()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .child(preset_field)
+                .child(high_pass);
             body = body
                 .child(fixture_evidence::anchor("aec-control-grid", control_grid))
                 .child(fixture_evidence::anchor(
@@ -4025,7 +3238,10 @@ impl Workspace {
                 );
             body = body.child(summary);
             if self.diagnostics_expanded {
-                body = body.child(self.processing_diagnostics(p, cx));
+                body = body.child(self.reveal(
+                    div().child(self.processing_diagnostics(p, cx)),
+                    "diagnostics-open",
+                ));
             }
         } else if stage == "rnnoise" {
             if let Some(spec) = self
@@ -4203,8 +3419,9 @@ impl Workspace {
         }
 
         let editor = div()
-            .w_full()
-            .rounded(px(12.))
+            .w(px(self.layout.editor_width()))
+            .flex_none()
+            .rounded(px(18.))
             .border_1()
             .border_color(rgb(p.line))
             .bg(rgb(p.surface))
@@ -4214,11 +3431,13 @@ impl Workspace {
             .child(heading)
             .child(body);
         let editor = fixture_evidence::anchor("processing-editor", editor);
+        let editor = self.reveal(editor, SharedString::from(format!("editor-{stage}")));
         div()
             .w_full()
             .flex()
-            .flex_col()
-            .gap(px(12.))
+            .items_start()
+            .when(self.layout.medium_content(), |page| page.flex_col())
+            .gap(px(18.))
             .child(self.stage_tabs(p, cx))
             .child(editor)
             .into_any_element()
@@ -4237,7 +3456,10 @@ impl Render for Workspace {
         if self.numeric_activation.is_none() {
             self.numeric_activation =
                 Some(cx.observe_window_activation(window, |s, window, cx| {
-                    if !window.is_window_active() {
+                    if window.is_window_active() {
+                        s.animate = motion::animations_enabled();
+                    } else {
+                        s.scroll_drag = None;
                         let stopped = s.stop_numeric_selection();
                         let cancelled = s
                             .editing
@@ -4271,7 +3493,7 @@ impl Render for Workspace {
             fixture_evidence::begin(
                 true,
                 json!({
-                    "language":format!("{:?}",self.ui.language),"view":std::env::args().find_map(|a| a.strip_prefix("--view=").map(str::to_owned)),"stage":self.stage,
+                    "language":format!("{:?}",self.ui.language),"view":(["monitor","routing","processing","about"][self.page]),"stage":self.stage,
                     "dirty":self.draft.dirty,"settings":self.settings_value(),"popup":self.popup,"popupIndex":self.popup_index,
                     "error":self.error,"configurationIssue":format!("{:?}",self.configuration_issue()),
                     "focus":self.focuses.borrow().iter().find(|(_, focus)|focus.is_focused(window)).map(|(id, _)|id.to_string()),
@@ -4303,6 +3525,7 @@ impl Render for Workspace {
             f32::from(window.viewport_size().height),
         );
         let layout = self.layout;
+
         if self.snapshot.is_none() {
             return div()
                 .size_full()
@@ -4320,133 +3543,42 @@ impl Render for Workspace {
                 )
                 .child(self.button("startup-quit", "退出 / Quit", Action::Quit, p, cx));
         }
-        let titles = [
-            ("monitor", "views.monitor.title"),
-            ("routing", "views.routing.title"),
-            ("processing", "views.processing.title"),
-            ("about", "views.about.title"),
-        ];
-        let content = vec![
-            self.monitor(p, cx),
-            self.routing(p, cx),
-            self.processing_page(p, cx),
-            self.about(p, cx),
-        ];
-        let mut sections = vec![];
-        for (index, ((id, title), body)) in titles.into_iter().zip(content).enumerate() {
-            let title = self.tr(title);
-            sections.push(
-                div()
-                    .id(SharedString::from(format!("view-{id}")))
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_w(px(1180.))
-                    .mx_auto()
-                    .flex_none()
-                    .when(index > 0, |section| {
-                        section
-                            .mt(px(layout.section_gap))
-                            .pt(px(layout.section_padding))
-                            .border_t_1()
-                            .border_color(rgb(p.line))
-                    })
-                    .when(index == 3, |section| {
-                        section.min_h(window.viewport_size().height - px(36.))
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .child(fixture_evidence::marker(format!("view-heading-{id}")))
-                            .h(px(47.))
-                            .mb(px(12.))
-                            .pt(px(2.))
-                            .pb(px(6.))
-                            .px(px(2.))
-                            .flex()
-                            .items_center()
-                            .gap(px(11.))
-                            .child(
-                                div().w(px(38.)).flex_none().child(
-                                    div()
-                                        .size(px(36.))
-                                        .rounded(px(9.))
-                                        .border_1()
-                                        .border_color(rgb(p.line_strong))
-                                        .bg(rgb(p.surface))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(self.icon(
-                                            [
-                                                "layout-dashboard",
-                                                "route",
-                                                "sliders-horizontal",
-                                                "info",
-                                            ][index],
-                                            18.,
-                                            p.accent,
-                                        )),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .line_height(px(14.))
-                                            .font_weight(FontWeight(700.))
-                                            .text_color(rgb(p.accent))
-                                            .child(self.eyebrow(
-                                                self.tr(&format!("views.{id}.eyebrow")),
-                                                p.accent,
-                                                true,
-                                                14.,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(heading_font(&title))
-                                            .text_size(px(18.))
-                                            .line_height(px(23.))
-                                            .font_weight(FontWeight(720.))
-                                            .child(fixture_evidence::text(title)),
-                                    ),
-                            ),
-                    )
-                    .child(body)
-                    .into_any_element(),
-            );
+        let (id, body) = match self.page {
+            1 => ("routing", self.routing(p, cx)),
+            2 => ("processing", self.processing_page(p, cx)),
+            3 => ("about", self.about(p, cx)),
+            _ => ("monitor", self.monitor(p, cx)),
+        };
+        let page = div()
+            .id(SharedString::from(format!("view-{id}")))
+            .relative()
+            .w(px(layout.content_width))
+            .mx_auto()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(fixture_evidence::marker(format!("view-heading-{id}")))
+            .child(body);
+        let page = self.reveal(div().flex_none().child(page), ("page", self.page));
+        if let Some(target) = self.pending_control_scroll.take() {
+            // Route controls are built only after navigation. Resolve their bounds after layout.
+            cx.on_next_frame(window, move |s, window, cx| {
+                if s.page != 1 {
+                    return;
+                }
+                if let Some(focus) = s.focuses.borrow().get(&target) {
+                    focus.focus(window);
+                }
+                if let Some(bounds) = s.control_bounds.borrow().get(&target) {
+                    let delta = s.scroll.bounds().top() + px(14.) - bounds.top();
+                    let y =
+                        (s.scroll.offset().y + delta).clamp(-s.scroll.max_offset().height, px(0.));
+                    s.scroll.set_offset(point(px(0.), y));
+                }
+                cx.notify();
+            });
         }
-        let scroll_bounds = self.scroll.bounds();
-        let tops: Vec<f32> = (0..4)
-            .map(|index| {
-                self.scroll
-                    .bounds_for_item(index)
-                    .map(|b| f32::from(b.origin.y - scroll_bounds.origin.y))
-                    .unwrap_or(f32::NAN)
-            })
-            .collect();
-        let active = xmic_app_runtime::ui_model::active_view_at(
-            -f32::from(self.scroll.offset().y),
-            xmic_app_runtime::ui_model::marker_offset(f32::from(scroll_bounds.size.height)),
-            &tops,
-        );
-        let active_index = xmic_app_runtime::ui_model::VIEWS
-            .iter()
-            .position(|v| *v == active)
-            .unwrap_or(0);
-        if active_index == 3 && !self.about_visited {
-            self.about_visited = true;
-            cx.notify();
-        }
-        let sidebar = self.sidebar(active_index, p, cx);
-        let mut main = div().flex_1().h_full().flex().flex_col().min_w_0().child(
+        let mut main = div().flex_1().min_h_0().flex().flex_col().child(
             div()
                 .flex_none()
                 .flex()
@@ -4454,29 +3586,36 @@ impl Render for Workspace {
                 .child(self.update_banner(p, cx))
                 .child(self.banners(p, cx)),
         );
+        let content = div()
+            .id("page-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .px(px(layout.page_padding))
+            .py(px(layout.page_top))
+            .flex()
+            .flex_col()
+            .child(page);
         main = main.child(
             div()
-                .id("page-content")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
-                .pl(px(layout.page_padding))
-                .pr(px(layout.page_padding + 9.))
-                .pt(px(layout.page_top))
-                .pb(px(layout.page_bottom))
                 .flex()
                 .flex_col()
-                .children(sections),
+                .child(content)
+                .child(self.scrollbar(p, cx)),
         );
         if self.draft.dirty || self.settings_reset_pending() {
-            main = main.child(self.apply_dock(p, cx));
+            main = main.child(self.reveal(self.apply_dock(p, cx), "show-apply"));
         }
         let mut root = div()
             .relative()
             .size_full()
             .flex()
+            .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .font_family(UI_FONT)
@@ -4555,7 +3694,13 @@ impl Render for Workspace {
                         })
                     {
                         let viewport = s.scroll.bounds();
-                        if bounds.origin.x >= px(s.layout.sidebar_width) {
+                        let fixed = focused.as_deref().is_some_and(|id| {
+                            id.starts_with("nav-")
+                                || id.starts_with("theme-")
+                                || id.starts_with("language-")
+                                || matches!(id, "power" | "apply" | "discard")
+                        });
+                        if !fixed {
                             let delta = if bounds.origin.y < viewport.origin.y + px(8.) {
                                 viewport.origin.y + px(8.) - bounds.origin.y
                             } else if bounds.bottom() > viewport.bottom() - px(8.) {
@@ -4675,8 +3820,9 @@ impl Render for Workspace {
                 let _ = w;
                 cx.notify();
             }))
-            .child(sidebar)
-            .child(main);
+            .child(self.top_bar(p, cx))
+            .child(main)
+            .child(self.engine_dock(p, cx));
         if let Some((id, _)) = &self.notice {
             let title = self.notice_title(id);
             let dialog_width = (f32::from(window.viewport_size().width) - 32.).min(760.);
@@ -4909,6 +4055,14 @@ impl Render for Workspace {
                             && let Some(view) = view.upgrade()
                         {
                             view.update(cx, |s, cx| {
+                                if s.scroll_drag.is_some() {
+                                    if event.dragging() {
+                                        s.drag_scrollbar(event.position.y);
+                                        cx.notify();
+                                    } else {
+                                        s.scroll_drag = None;
+                                    }
+                                }
                                 let numeric_changed = if event.dragging() {
                                     s.drag_numeric_selection(event.position, window)
                                 } else {
@@ -4937,6 +4091,7 @@ impl Render for Workspace {
                                     s.drag_notice_selection(event.position, window);
                                 let stopped = s.stop_numeric_selection();
                                 let notice_stopped = s.notice_selection.stop();
+                                s.scroll_drag = None;
                                 let slider_stopped = stop_slider_drag(&mut s.dragging);
                                 if stopped
                                     || notice_stopped

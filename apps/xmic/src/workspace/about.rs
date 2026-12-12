@@ -1,4 +1,4 @@
-//! About composition and states from the immutable 4053f5e AboutView and CSS.
+//! Product identity, updates, runtime diagnostics, signal trace and licenses.
 use super::*;
 use xmic_app_runtime::debug_trace::DebugTrace;
 
@@ -27,13 +27,6 @@ fn notice_text(id: &str) -> Option<&'static str> {
         "Third-party" => Some(include_str!("../../../../THIRD_PARTY_NOTICES.md")),
         _ => None,
     }
-}
-
-struct DiagnosticItem {
-    label: &'static str,
-    value: String,
-    detail: Option<String>,
-    danger: bool,
 }
 
 fn validation_state(diagnostics: &Value) -> (&'static str, Option<&str>) {
@@ -168,15 +161,6 @@ fn timeline_preview(trace: &DebugTrace) -> String {
 }
 
 impl Workspace {
-    fn about_mode(&self) -> String {
-        self.snapshot
-            .as_ref()
-            .filter(|_| self.about_visited)
-            .and_then(|snapshot| snapshot.diagnostics["mode"].as_str())
-            .map(|mode| self.tr(&format!("about.modes.{mode}")))
-            .unwrap_or_else(|| "--".into())
-    }
-
     pub(super) fn about_line_count(
         &self,
         text: &str,
@@ -198,6 +182,9 @@ impl Workspace {
     }
 
     fn about_path(&self, text: String, width: f32, cx: &Context<Self>) -> String {
+        if self.text_width(&text, 12., 400., true, cx) <= width {
+            return text;
+        }
         let mut wrapped = String::new();
         let mut used = 0.;
         for ch in text.chars() {
@@ -212,269 +199,12 @@ impl Workspace {
         wrapped
     }
 
-    fn about_subtitle(&self, text: &str, width: f32, cx: &Context<Self>) -> String {
-        // CSS allows breaks after hyphens and ignores a trailing space when fitting a line.
-        let tokens = if text
-            .chars()
-            .any(|ch| ('\u{2e80}'..='\u{ffef}').contains(&ch))
-        {
-            text.chars().map(|ch| ch.to_string()).collect::<Vec<_>>()
-        } else {
-            text.split_inclusive([' ', '-'])
-                .flat_map(|token| {
-                    if self.text_width(token.trim_end(), 12., 400., false, cx) > width.max(1.) {
-                        token.chars().map(|ch| ch.to_string()).collect::<Vec<_>>()
-                    } else {
-                        vec![token.to_owned()]
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        for token in tokens {
-            let candidate = format!("{line}{token}");
-            if !line.is_empty()
-                && self.text_width(candidate.trim_end(), 12., 400., false, cx) > width.max(1.)
-            {
-                lines.push(line.trim_end().to_owned());
-                line.clear();
-            }
-            line.push_str(&token);
-        }
-        if !line.is_empty() {
-            lines.push(line.trim_end().to_owned());
-        }
-        lines.join("\n")
-    }
-
-    fn about_heading_height(
-        &self,
-        width: f32,
-        subtitle: &str,
-        trailing_width: f32,
-        cx: &Context<Self>,
-    ) -> f32 {
-        let text_width = (width - 74. - trailing_width).max(1.);
-        (38. + 16.
-            * self
-                .about_subtitle(&self.tr(subtitle), text_width, cx)
-                .lines()
-                .count() as f32)
-            .max(46.)
-    }
-
-    fn about_diagnostic_items(&self, width: f32, cx: &Context<Self>) -> Vec<DiagnosticItem> {
-        let Some(snapshot) = &self.snapshot else {
-            return Vec::new();
-        };
-        let d = &snapshot.diagnostics;
-        let value = |key: &str| {
-            d[key].as_str().map(str::to_owned).unwrap_or_else(|| {
-                if d[key].is_null() {
-                    self.tr("about.unavailable")
-                } else {
-                    d[key].to_string()
-                }
-            })
-        };
-        let columns = if self.layout.narrow_content() { 1. } else { 2. };
-        let value_width = (width - 30. - (columns - 1.)) / columns - 20.;
-        let path = |key: &str| self.about_path(value(key), value_width, cx);
-        let (validation_key, detail) = validation_state(d);
-        [
-            (
-                "about.mode",
-                self.tr(&format!("about.modes.{}", value("mode"))),
-            ),
-            ("about.dataDirectory", path("dataDirectory")),
-            ("about.runtimeDirectory", path("runtimeDirectory")),
-            ("about.renderer", renderer_identity()),
-            (
-                "about.dspSource",
-                self.tr(&format!("about.sources.{}", value("dspSource"))),
-            ),
-            ("about.dspLibrary", path("dspLibraryPath")),
-            ("about.expectedAbi", value("expectedDspAbi")),
-            ("about.actualAbi", value("actualDspAbi")),
-            ("about.validation", self.tr(validation_key)),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (label, value))| DiagnosticItem {
-            label,
-            value,
-            detail: if index == 8 {
-                detail.map(str::to_owned)
-            } else {
-                None
-            },
-            danger: index == 8 && validation_key == "about.validationFailed",
-        })
-        .collect()
-    }
-
-    fn about_legal_action_lines(
-        &self,
-        reference_key: &str,
-        width: f32,
-        cx: &Context<Self>,
-    ) -> Vec<String> {
-        // Native legal viewers occupy the original responsive quick-action slots.
-        // The source buttons use weight 650, including when measuring wrapped labels.
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        for word in self.tr(reference_key).split_whitespace() {
-            let candidate = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if !line.is_empty()
-                && self.text_width(&candidate, 12., 650., false, cx) > (width - 72.).max(1.)
-            {
-                lines.push(line);
-                line = word.to_owned();
-            } else {
-                line = candidate;
-            }
-        }
-        lines.push(line);
-        lines
-    }
-
-    fn about_legal_action_height(
-        &self,
-        reference_key: &str,
-        width: f32,
-        cx: &Context<Self>,
-    ) -> f32 {
-        (12. + 16.
-            * self
-                .about_legal_action_lines(reference_key, width, cx)
-                .len() as f32)
-            .max(32.)
-    }
-
-    fn about_legal_actions_height(&self, width: f32, cx: &Context<Self>) -> f32 {
-        [
-            "about.openProject",
-            "about.openMplLicense",
-            "about.openMplSource",
-        ]
-        .into_iter()
-        .map(|key| self.about_legal_action_height(key, width, cx))
-        .sum::<f32>()
-            + 2. * 7.
-    }
-
-    fn about_summary_height(&self, left: f32, right: f32, cx: &Context<Self>) -> f32 {
-        let mode = self.about_mode();
-        let badge_width = self.text_width(&mode, 11., 650., true, cx) + 18.;
-        let version = format!(
-            "{}: v{}",
-            self.tr("about.version"),
-            env!("CARGO_PKG_VERSION")
-        );
-        let product_height = (23.
-            + 15.
-                * self.about_line_count(&version, left - 86. - badge_width, 11., true, cx) as f32)
-            .max(36.);
-        let custom_height = if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| self.about_visited && s.diagnostics["dspCustom"] == true)
-        {
-            13. + 20.
-                + 16.
-                + 2.
-                + 16.
-                    * self.about_line_count(
-                        &self.tr("about.customDspBody"),
-                        left - 75.,
-                        11.,
-                        false,
-                        cx,
-                    ) as f32
-        } else {
-            0.
-        };
-        let overview = 2.
-            + self.about_heading_height(left, "about.overviewSubtitle", 0., cx)
-            + 28.
-            + product_height
-            + custom_height
-            + 13.
-            + self.about_legal_actions_height(left, cx);
-        let copied = self
-            .copied
-            .as_ref()
-            .is_some_and(|(target, time)| target == "copy" && time.elapsed().as_secs_f32() < 1.8);
-        let copy_width = self.about_copy_width(
-            if copied {
-                "about.copied"
-            } else {
-                "about.copyDiagnostics"
-            },
-            true,
-            cx,
-        );
-        let mut body = 128_f32;
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| self.about_visited && s.diagnostics.is_object())
-        {
-            let cell_width = (right - 31.) / 2. - 20.;
-            let items = self.about_diagnostic_items(right, cx);
-            body = 28.
-                + [vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7], vec![8]]
-                    .iter()
-                    .map(|indices| {
-                        let row = indices.iter().map(|index| &items[*index]);
-                        row.map(|item| {
-                            16. + 15.
-                                * self.about_line_count(
-                                    &self.tr(item.label),
-                                    cell_width,
-                                    11.,
-                                    false,
-                                    cx,
-                                ) as f32
-                                + 2.
-                                + 17.
-                                    * self.about_line_count(&item.value, cell_width, 12., true, cx)
-                                        as f32
-                                + item
-                                    .detail
-                                    .as_ref()
-                                    .map(|detail| {
-                                        2. + 16.
-                                            * self.about_line_count(
-                                                detail, cell_width, 11., false, cx,
-                                            ) as f32
-                                    })
-                                    .unwrap_or(0.)
-                        })
-                        .fold(0_f32, f32::max)
-                    })
-                    .sum::<f32>()
-                + 4.;
-        }
-        overview
-            .max(
-                2. + self.about_heading_height(right, "about.diagnosticsSubtitle", copy_width, cx)
-                    + body,
-            )
-            .ceil()
-    }
-
     fn about_button(
         &self,
         id: &str,
         key: &str,
         action: Action,
-        icon: Option<&str>,
+        icon: &str,
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -486,44 +216,11 @@ impl Workspace {
         let disabled = self.action_disabled(&action);
         let danger = id == "about-retry";
         let foreground = if danger { p.danger_button_text } else { p.text };
-        let icon_size = if icon == Some("external-link") {
-            14.
-        } else {
-            13.
-        };
-        let button_width = self.text_width(&label, 12., 650., false, cx)
-            + 22.
-            + if icon.is_some() { icon_size + 6. } else { 0. };
-        let reference_key = match id {
-            "project" => Some("about.openProject"),
-            "about-mit-license" => Some("about.openMplLicense"),
-            "about-cargo-notices" => Some("about.openMplSource"),
-            _ => None,
-        };
-        let overview_width = if self.layout.narrow_content() {
-            self.layout.content_width
-        } else {
-            ((self.layout.content_width - 14.) * 0.4).max(220.)
-        };
-        let height = reference_key
-            .map(|key| self.about_legal_action_height(key, overview_width, cx))
-            .unwrap_or(32.);
-        let wrapped_slot = reference_key.filter(|_| height > 32.).map(|key| {
-            let max_label_width = self
-                .about_legal_action_lines(key, overview_width, cx)
-                .iter()
-                .map(|line| self.text_width(line, 12., 650., false, cx))
-                .fold(0_f32, f32::max);
-            ((overview_width - 72.).max(1.), max_label_width)
-        });
-        let mut button = self
-            .control(id.to_owned(), action, p, cx)
-            .when(reference_key.is_none(), |button| button.w(px(button_width)))
-            .min_h(px(height))
+        self.control(id.to_owned(), action, p, cx)
+            .h(px(34.))
             .flex_none()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(px(7.))
+            .px(px(12.))
+            .rounded(px(9.))
             .border_1()
             .border_color(rgb(if danger {
                 p.danger_button_border
@@ -562,179 +259,99 @@ impl Workspace {
                             p.text
                         }))
                 })
-            });
-        if let Some(icon) = icon {
-            button =
-                button.child(self.icon(if copied { "check" } else { icon }, icon_size, foreground));
-        }
-        // A wrapped legacy action reserves the full anonymous flex-text slot;
-        // constrain the truthful native label inside it and center both lines.
-        let label = if let Some((slot_width, max_label_width)) = wrapped_slot {
-            div()
-                .w(px(slot_width))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w(px(max_label_width))
-                        .text_center()
-                        .child(fixture_evidence::text(label)),
-                )
-        } else {
-            div()
-                .when(reference_key.is_none(), |label| label.whitespace_nowrap())
-                .child(fixture_evidence::text(label))
-        };
-        button.child(label).into_any_element()
-    }
-
-    fn about_badge(&self, text: String, recording: bool, p: Palette) -> Div {
-        div()
-            .flex_none()
-            .px(px(8.))
-            .py(px(3.))
-            .rounded_full()
-            .border_1()
-            .border_color(rgb(if recording { p.danger } else { p.line_strong }))
-            .bg(rgb(p.bg))
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .line_height(px(15.))
-            .font_weight(FontWeight(650.))
-            .text_color(rgb(if recording { p.danger } else { p.accent }))
+            })
             .whitespace_nowrap()
-            .child(fixture_evidence::text(text))
+            .child(self.icon(if copied { "check" } else { icon }, 14., foreground))
+            .child(fixture_evidence::text(label))
+            .into_any_element()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The source heading has a measured trailing action column"
-    )]
     fn about_heading(
         &self,
-        width: f32,
         icon: &str,
         title: &str,
         subtitle: &str,
-        trailing: Option<(f32, AnyElement)>,
+        actions: Option<AnyElement>,
         p: Palette,
-        cx: &Context<Self>,
     ) -> Div {
-        // The source grid retains its empty third column and both nine-pixel gaps.
-        let text_width =
-            (width - 74. - trailing.as_ref().map(|(width, _)| *width).unwrap_or(0.)).max(1.);
-        let height = self.about_heading_height(
-            width,
-            subtitle,
-            trailing.as_ref().map(|(width, _)| *width).unwrap_or(0.),
-            cx,
-        );
+        let stacked = self.layout.medium_content() && title == "about.debug.title";
         let title = self.tr(title);
-        let style = TextStyle {
-            font_family: UI_FONT.into(),
-            font_size: px(14.).into(),
-            font_weight: FontWeight(670.),
-            ..Default::default()
-        };
-        let mut runs = vec![style.to_run(title.len())];
-        let clipped = cx
-            .text_system()
-            .line_wrapper(style.font(), px(14.))
-            .truncate_line(title.into(), px(text_width), "…", &mut runs);
         div()
             .flex_none()
-            .min_h(px(height))
-            .px(px(14.))
-            .py(px(9.))
-            .border_b_1()
-            .border_color(rgb(p.line))
+            .px(px(20.))
+            .py(px(16.))
             .flex()
-            .items_center()
-            .gap(px(9.))
+            .when(stacked, |row| row.flex_col().items_start())
+            .when(!stacked, |row| row.items_center())
+            .gap(px(12.))
             .child(
                 div()
-                    .size(px(26.))
-                    .flex_none()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(p.line_strong))
-                    .bg(rgb(p.bg))
+                    .min_w_0()
+                    .when(!stacked, |copy| copy.flex_1())
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(self.icon(icon, 14., p.accent)),
-            )
-            .child(
-                div()
-                    .w(px(text_width))
-                    .flex_none()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .gap(px(12.))
                     .child(
                         div()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(670.))
-                            .child(fixture_evidence::text(clipped)),
+                            .size(px(34.))
+                            .flex_none()
+                            .rounded(px(10.))
+                            .bg(rgba(p.nav_active_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.icon(icon, 18., p.accent)),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(rgb(p.muted))
-                            .whitespace_nowrap()
-                            .child(fixture_evidence::text(self.about_subtitle(
-                                &self.tr(subtitle),
-                                text_width,
-                                cx,
-                            ))),
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_family(heading_font(&title))
+                                    .text_size(px(16.))
+                                    .line_height(px(21.))
+                                    .font_weight(FontWeight(680.))
+                                    .child(fixture_evidence::text(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(p.muted))
+                                    .child(fixture_evidence::text(self.tr(subtitle))),
+                            ),
                     ),
             )
-            .children(trailing.map(|(_, element)| element))
+            .children(actions)
     }
 
-    fn about_panel(&self, width: f32, heading: Div, body: AnyElement, p: Palette) -> Div {
+    fn about_panel(&self, p: Palette) -> Div {
         div()
-            .w(px(width))
+            .w_full()
             .min_w_0()
             .flex_none()
-            .rounded(px(12.))
+            .rounded(px(16.))
             .border_1()
             .border_color(rgb(p.line))
             .bg(rgb(p.surface))
             .shadow(vec![p.surface_shadow()])
-            .overflow_hidden()
             .flex()
             .flex_col()
-            .child(heading)
-            .child(body)
     }
 
-    fn about_diagnostic(
-        &self,
-        label: &str,
-        value: String,
-        detail: Option<String>,
-        danger: bool,
-        p: Palette,
-    ) -> Div {
+    fn about_diagnostic(&self, label: &str, value: String, color: u32, p: Palette) -> Div {
         div()
             .min_w_0()
-            .px(px(10.))
-            .py(px(8.))
-            .bg(rgb(p.surface))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(px(4.))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .line_height(px(15.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
                     .text_color(rgb(p.muted))
                     .child(fixture_evidence::text(self.tr(label))),
             )
@@ -742,18 +359,12 @@ impl Workspace {
                 div()
                     .min_w_0()
                     .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(rgb(if danger { p.danger } else { p.secondary }))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(550.))
+                    .text_color(rgb(color))
                     .child(fixture_evidence::text(value)),
             )
-            .children(detail.map(|text| {
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(rgb(p.danger))
-                    .child(fixture_evidence::text(text))
-            }))
     }
 
     fn about_warning(&self, title: Option<String>, body: String, healthy: bool, p: Palette) -> Div {
@@ -802,272 +413,263 @@ impl Workspace {
             )
     }
 
-    fn about_copy_width(&self, key: &str, icon: bool, cx: &Context<Self>) -> f32 {
-        self.text_width(&self.tr(key), 12., 650., false, cx) + 22. + if icon { 19. } else { 0. }
-    }
-
-    fn about_diagnostics(&self, width: f32, p: Palette, cx: &Context<Self>) -> Div {
-        let copied = self
-            .copied
-            .as_ref()
-            .is_some_and(|(target, time)| target == "copy" && time.elapsed().as_secs_f32() < 1.8);
-        let copy_width = self.about_copy_width(
-            if copied {
-                "about.copied"
-            } else {
-                "about.copyDiagnostics"
-            },
-            true,
-            cx,
-        );
+    fn about_diagnostics(&self, p: Palette, cx: &Context<Self>) -> Div {
         let heading = self.about_heading(
-            width,
             "folder-cog",
             "about.diagnosticsTitle",
             "about.diagnosticsSubtitle",
-            Some((
-                copy_width,
-                self.about_button(
-                    "about-copy",
-                    "about.copyDiagnostics",
-                    Action::Copy,
-                    Some("copy"),
-                    p,
-                    cx,
-                ),
+            Some(self.about_button(
+                "about-copy",
+                "about.copyDiagnostics",
+                Action::Copy,
+                "copy",
+                p,
+                cx,
             )),
             p,
-            cx,
         );
-        let mut body = div().min_h(px(128.)).p(px(14.));
-        if self.about_visited
-            && let Some(snapshot) = &self.snapshot
-        {
-            let d = &snapshot.diagnostics;
-            if d.is_null() {
+        let mut body = div().px(px(20.)).pb(px(18.)).flex().flex_col().gap(px(14.));
+        let data = self
+            .snapshot
+            .as_ref()
+            .filter(|_| self.about_visited)
+            .map(|snapshot| &snapshot.diagnostics);
+        match data {
+            None | Some(Value::Null) => {
                 body = body.child(
                     div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
                         .text_color(rgb(p.muted))
                         .child(fixture_evidence::text(self.tr("about.diagnosticsLoading"))),
                 );
-            } else if !d.is_object() {
+            }
+            Some(d) if d.is_object() => {
+                let value = |key: &str| match &d[key] {
+                    Value::Null => self.tr("about.unavailable"),
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let (validation_key, detail) = validation_state(d);
+                let validation_color = match validation_key {
+                    "about.validationFailed" => p.danger,
+                    "about.validationValid" => p.cyan,
+                    _ => p.amber,
+                };
+                let summary = [
+                    (
+                        "about.mode",
+                        self.tr(&format!("about.modes.{}", value("mode"))),
+                    ),
+                    ("about.renderer", renderer_identity()),
+                    (
+                        "about.dspSource",
+                        self.tr(&format!("about.sources.{}", value("dspSource"))),
+                    ),
+                    ("about.expectedAbi", value("expectedDspAbi")),
+                    ("about.actualAbi", value("actualDspAbi")),
+                    ("about.validation", self.tr(validation_key)),
+                ];
+                body = body.child(
+                    div()
+                        .grid()
+                        .grid_cols(3)
+                        .gap(px(16.))
+                        .p(px(15.))
+                        .rounded(px(11.))
+                        .bg(rgb(p.raised))
+                        .children(summary.into_iter().map(|(label, value)| {
+                            let color = if label == "about.validation" {
+                                validation_color
+                            } else {
+                                p.text
+                            };
+                            let cell = self.about_diagnostic(label, value, color, p);
+                            if label == "about.renderer" {
+                                fixture_evidence::anchor("about-renderer", cell)
+                            } else {
+                                cell
+                            }
+                        })),
+                );
+                if let Some(message) = detail {
+                    body = body.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.danger))
+                            .child(fixture_evidence::text(message.to_owned())),
+                    );
+                }
+                if d["dspCustom"] == true {
+                    body = body.child(self.about_warning(
+                        Some(self.tr("about.customDspTitle")),
+                        self.tr("about.customDspBody"),
+                        false,
+                        p,
+                    ));
+                }
+                // Reserve one consistent label column so long DLL paths can use the rest.
+                let path_width = self.layout.content_width - 42. - 138. - 12.;
+                for (key, label) in [
+                    ("dataDirectory", "about.dataDirectory"),
+                    ("runtimeDirectory", "about.runtimeDirectory"),
+                    ("dspLibraryPath", "about.dspLibrary"),
+                ] {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .child(
+                                div()
+                                    .w(px(138.))
+                                    .flex_none()
+                                    .text_color(rgb(p.muted))
+                                    .child(fixture_evidence::text(self.tr(label))),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .font_family(MONO_FONT)
+                                    .text_color(rgb(p.secondary))
+                                    .child(fixture_evidence::text(self.about_path(
+                                        value(key),
+                                        path_width,
+                                        cx,
+                                    ))),
+                            ),
+                    );
+                }
+            }
+            Some(_) => {
                 body = body.child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(10.))
-                        .text_size(px(12.))
-                        .line_height(px(17.))
                         .text_color(rgb(p.danger))
                         .child(fixture_evidence::text(self.tr("about.diagnosticsFailed")))
                         .child(self.about_button(
                             "about-retry",
                             "about.retry",
                             Action::Refresh,
-                            Some("refresh-cw"),
+                            "refresh-cw",
                             p,
                             cx,
                         )),
-                );
-            } else {
-                let left_edges = std::rc::Rc::new(std::cell::RefCell::new([px(0.); 4]));
-                body = body.child(
-                    div()
-                        .grid()
-                        .grid_cols(if self.layout.narrow_content() { 1 } else { 2 })
-                        .gap(px(1.))
-                        .bg(rgb(p.line))
-                        .children(
-                            self.about_diagnostic_items(width, cx)
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, item)| {
-                                    let renderer = item.label == "about.renderer";
-                                    let cell = self.about_diagnostic(
-                                        item.label,
-                                        item.value,
-                                        item.detail,
-                                        item.danger,
-                                        p,
-                                    );
-                                    let cell = if renderer {
-                                        fixture_evidence::anchor("about-renderer", cell)
-                                    } else {
-                                        cell
-                                    };
-                                    if self.layout.narrow_content() {
-                                        cell
-                                    } else {
-                                        let cell = cell
-                                            .col_start((index % 2 + 1) as i16)
-                                            .row_start((index / 2 + 1) as i16)
-                                            .when(index == 8, |cell| cell.col_span(2));
-                                        if index == 8 {
-                                            return cell;
-                                        }
-                                        let measured_edges = left_edges.clone();
-                                        let painted_edges = left_edges.clone();
-                                        cell.relative().child(
-                                            canvas(
-                                                move |bounds, _, _| {
-                                                    if index % 2 == 0 {
-                                                        measured_edges.borrow_mut()[index / 2] =
-                                                            bounds.right();
-                                                    }
-                                                },
-                                                move |bounds, _, window, _| {
-                                                    if index % 2 == 1 {
-                                                        // Rounded grid tracks can expose two pixels
-                                                        // of background. Keep one divider pixel and
-                                                        // extend only this row's surface over the rest.
-                                                        let left = painted_edges.borrow()
-                                                            [index / 2]
-                                                            + px(1.);
-                                                        let extra = bounds.origin.x - left;
-                                                        if extra > px(0.) {
-                                                            window.paint_quad(fill(
-                                                                Bounds::new(
-                                                                    point(left, bounds.origin.y),
-                                                                    size(extra, bounds.size.height),
-                                                                ),
-                                                                rgb(p.surface),
-                                                            ));
-                                                        }
-                                                    }
-                                                },
-                                            )
-                                            .absolute()
-                                            .inset_0(),
-                                        )
-                                    }
-                                }),
-                        ),
                 );
             }
         }
         fixture_evidence::anchor(
             "about-diagnostics",
-            self.about_panel(width, heading, body.into_any_element(), p),
+            self.about_panel(p).child(heading).child(body),
         )
     }
 
-    fn about_overview(&self, width: f32, p: Palette, cx: &Context<Self>) -> Div {
-        let mode = self.about_mode();
-        let heading = self.about_heading(
-            width,
-            "info",
-            "about.overviewTitle",
-            "about.overviewSubtitle",
-            None,
-            p,
-            cx,
-        );
-        let mut body = div().p(px(14.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(36.))
-                        .flex_none()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(rgb(p.accent))
-                        .bg(rgb(p.accent))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(self.icon("info", 18., p.accent_ink)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .line_height(px(22.))
-                                .font_weight(FontWeight(700.))
-                                .child(fixture_evidence::text("XMic")),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .text_color(rgb(p.muted))
-                                .child(fixture_evidence::text(format!(
-                                    "{}: v{}",
-                                    self.tr("about.version"),
-                                    env!("CARGO_PKG_VERSION")
-                                ))),
-                        ),
-                )
-                .child(self.about_badge(mode, false, p)),
-        );
-        if self
+    fn about_overview(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let distribution = self
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| self.about_visited && snapshot.diagnostics["dspCustom"] == true)
-        {
-            body = body.child(div().mt(px(13.)).child(self.about_warning(
-                Some(self.tr("about.customDspTitle")),
-                self.tr("about.customDspBody"),
-                false,
+            .map(|snapshot| {
+                self.tr(&format!(
+                    "updater.distributions.{}",
+                    snapshot.updater.distribution
+                ))
+            })
+            .unwrap_or_else(|| self.tr("about.unavailable"));
+        let version = format!("v{} · {distribution}", env!("CARGO_PKG_VERSION"));
+        let identity = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .size(px(54.))
+                    .flex_none()
+                    .rounded(px(16.))
+                    .bg(linear_gradient(
+                        140.,
+                        linear_color_stop(rgb(0x9981ff), 0.),
+                        linear_color_stop(rgb(0x5540d8), 1.),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.icon("brand-audio-waveform", 34., 0xffffff)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .line_height(px(29.))
+                            .font_weight(FontWeight(760.))
+                            .child(fixture_evidence::text("XMic")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(rgb(p.secondary))
+                            .child(fixture_evidence::text(version)),
+                    ),
+            );
+        let links = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(self.about_button(
+                "project",
+                "about.openProject",
+                Action::AboutLink("https://github.com/mengshouer/XMic"),
+                "external-link",
                 p,
-            )));
-        }
-        body = body.child(
-            div()
-                .mt(px(13.))
-                .min_h(px(self.about_legal_actions_height(width, cx)))
-                .flex()
-                .flex_col()
-                .gap(px(7.))
-                .child(self.about_button(
-                    "project",
-                    "about.openProject",
-                    Action::AboutLink("https://github.com/mengshouer/XMic"),
-                    Some("external-link"),
-                    p,
-                    cx,
-                ))
-                .child(self.about_button(
-                    "about-mit-license",
-                    "about.openMitLicense",
-                    Action::Notice("XMic MIT".into()),
-                    Some("external-link"),
-                    p,
-                    cx,
-                ))
-                .child(self.about_button(
-                    "about-cargo-notices",
-                    "about.openCargoNotices",
-                    Action::Notice("Cargo".into()),
-                    Some("external-link"),
-                    p,
-                    cx,
-                )),
-        );
+                cx,
+            ))
+            .child(self.about_button(
+                "about-mit-license",
+                "about.openMitLicense",
+                Action::Notice("XMic MIT".into()),
+                "file-text",
+                p,
+                cx,
+            ))
+            .child(self.about_button(
+                "about-cargo-notices",
+                "about.openCargoNotices",
+                Action::Notice("Cargo".into()),
+                "book-open-text",
+                p,
+                cx,
+            ));
         fixture_evidence::anchor(
             "about-overview",
-            self.about_panel(width, heading, body.into_any_element(), p),
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(14.))
+                .p(px(20.))
+                .rounded_t(px(15.))
+                .bg(linear_gradient(
+                    105.,
+                    linear_color_stop(rgb(if p.dark { 0x302949 } else { 0xedeaff }), 0.),
+                    linear_color_stop(rgb(p.surface), 1.),
+                ))
+                .child(identity)
+                .child(links),
         )
     }
 
     fn about_debug(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let width = self.layout.content_width;
-        let copied = self
-            .copied
-            .as_ref()
-            .is_some_and(|(target, time)| target == "copy" && time.elapsed().as_secs_f32() < 1.8);
         let badge = if self.trace.enabled {
             format!(
                 "{} · {}s",
@@ -1082,33 +684,50 @@ impl Workspace {
         } else {
             "about.debug.enable"
         };
-        let report_key = if copied {
-            "about.copied"
-        } else {
-            "about.debug.copyReport"
-        };
-        let badge_width = self.text_width(&badge, 11., 650., true, cx) + 18.;
-        let mut actions_width = badge_width
-            + self.about_copy_width(toggle_key, false, cx)
-            + self.about_copy_width(report_key, true, cx)
-            + 12.;
         let mut actions = div()
             .flex()
             .flex_wrap()
+            .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
-                self.about_badge(badge, self.trace.enabled, p)
-                    .w(px(badge_width)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .mr(px(4.))
+                    .text_color(rgb(if self.trace.enabled {
+                        p.danger
+                    } else {
+                        p.muted
+                    }))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(rgb(if self.trace.enabled {
+                                p.danger
+                            } else {
+                                p.muted
+                            })),
+                    )
+                    .child(fixture_evidence::text(badge)),
             )
-            .child(self.about_button("debug", toggle_key, Action::Debug, None, p, cx));
+            .child(self.about_button(
+                "debug",
+                toggle_key,
+                Action::Debug,
+                if self.trace.enabled { "square" } else { "play" },
+                p,
+                cx,
+            ));
         if !self.trace.samples.is_empty() {
-            actions_width += self.about_copy_width("about.debug.clear", true, cx) + 6.;
             actions = actions.child(self.about_button(
                 "clear",
                 "about.debug.clear",
                 Action::ClearDebug,
-                Some("trash-2"),
+                "trash-2",
                 p,
                 cx,
             ));
@@ -1117,23 +736,18 @@ impl Workspace {
             "debug-copy",
             "about.debug.copyReport",
             Action::Copy,
-            Some("copy"),
+            "copy",
             p,
             cx,
         ));
-        // The source auto column can consume the space beside a zero-width copy column.
-        let actions_width = actions_width.min((width - 74.).max(1.));
-        actions = actions.w(px(actions_width)).flex_none();
         let heading = self.about_heading(
-            width,
             "activity",
             "about.debug.title",
             "about.debug.subtitle",
-            Some((actions_width, actions.into_any_element())),
+            Some(actions.into_any_element()),
             p,
-            cx,
         );
-        let mut body = div().p(px(14.));
+        let mut body = div().px(px(20.)).pb(px(18.));
         if let Some(snapshot) = &self.snapshot {
             let m = &snapshot.engine.metrics;
             let db = |n: Option<f32>| {
@@ -1191,29 +805,26 @@ impl Workspace {
                     ),
                 ),
             ];
-            // The later .about-diagnostics-list rule overrides the earlier auto-fit rule.
-            let columns = if self.layout.narrow_content() { 1 } else { 2 };
             body = body.child(
                 div()
                     .grid()
-                    .grid_cols(columns)
-                    .gap(px(1.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .bg(rgb(p.line))
-                    .overflow_hidden()
+                    .grid_cols(4)
+                    .gap(px(16.))
+                    .p(px(15.))
+                    .rounded(px(11.))
+                    .bg(rgb(p.raised))
                     .children(
                         fields
                             .into_iter()
                             .enumerate()
                             .map(|(index, (label, value))| {
-                                let cell = self.about_diagnostic(label, value, None, false, p);
-                                if index == 7 && index % usize::from(columns) == 0 {
-                                    cell.col_span(columns)
-                                } else {
-                                    cell
-                                }
+                                let color = match index {
+                                    1 => p.accent,
+                                    3 => p.cyan,
+                                    _ => p.text,
+                                };
+                                self.about_diagnostic(label, value, color, p)
+                                    .when(index >= 4, |cell| cell.col_span(2))
                             }),
                     ),
             );
@@ -1274,7 +885,7 @@ impl Workspace {
         }
         fixture_evidence::anchor(
             "about-debug",
-            self.about_panel(width, heading, body.into_any_element(), p),
+            self.about_panel(p).child(heading).child(body),
         )
     }
 
@@ -1307,110 +918,78 @@ impl Workspace {
     }
 
     pub(super) fn about(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
-        let width = self.layout.content_width;
-        let left = if self.layout.narrow_content() {
-            width
-        } else {
-            ((width - 14.) * 0.4).max(220.)
-        };
-        let right = if self.layout.narrow_content() {
-            width
-        } else {
-            width - left - 14.
-        };
         let heading = self.about_heading(
-            width,
             "book-open-text",
             "about.noticesTitle",
             "about.noticesSubtitle",
             None,
             p,
-            cx,
         );
-        let list = div()
-            .grid()
-            .grid_cols(if self.layout.narrow_content() { 1 } else { 2 })
-            .gap(px(1.))
-            .bg(rgb(p.line))
-            .children(NOTICES.into_iter().map(|(id, key)| {
-                let title = self.tr(&format!("about.notices.{key}.title"));
-                let description = self.tr(&format!("about.notices.{key}.description"));
-                self.control(format!("license-{id}"), Action::Notice(id.into()), p, cx)
-                    .min_w_0()
-                    .min_h(px(56.))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .bg(rgb(p.surface))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .hover(|style| style.bg(rgb(p.raised)))
-                    .child(div().w(px(18.)).flex_none().child(self.icon(
-                        "file-text",
-                        15.,
-                        p.accent,
-                    )))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .line_height(px(17.))
-                                    .font_weight(FontWeight(650.))
-                                    .child(fixture_evidence::text(title)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.))
-                                    .text_color(rgb(p.muted))
-                                    .child(fixture_evidence::text(description)),
-                            ),
-                    )
-                    .child(div().w(px(14.)).flex_none().child(self.icon(
-                        "external-link",
-                        13.,
-                        p.muted,
-                    )))
-            }));
-        let summary_height = self.about_summary_height(left, right, cx);
+        let list =
+            div()
+                .px(px(12.))
+                .pb(px(12.))
+                .flex()
+                .flex_col()
+                .children(NOTICES.into_iter().map(|(id, key)| {
+                    let title = self.tr(&format!("about.notices.{key}.title"));
+                    let description = self.tr(&format!("about.notices.{key}.description"));
+                    self.control(format!("license-{id}"), Action::Notice(id.into()), p, cx)
+                        .min_w_0()
+                        .min_h(px(58.))
+                        .px(px(10.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .hover(|style| style.bg(rgb(p.raised)))
+                        .child(div().w(px(18.)).flex_none().child(self.icon(
+                            "file-text",
+                            15.,
+                            p.accent,
+                        )))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .line_height(px(17.))
+                                        .font_weight(FontWeight(650.))
+                                        .child(fixture_evidence::text(title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.))
+                                        .text_color(rgb(p.muted))
+                                        .child(fixture_evidence::text(description)),
+                                ),
+                        )
+                        .child(div().w(px(14.)).flex_none().child(self.icon(
+                            "chevron-right",
+                            14.,
+                            p.muted,
+                        )))
+                }));
         div()
             .w_full()
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(self.about_updates(p, cx))
+            .gap(px(16.))
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .when(self.layout.narrow_content(), |grid| grid.flex_col())
-                    .gap(px(14.))
-                    .child(
-                        self.about_overview(left, p, cx)
-                            .when(!self.layout.narrow_content(), |panel| {
-                                panel.h(px(summary_height))
-                            }),
-                    )
-                    .child(
-                        self.about_diagnostics(right, p, cx)
-                            .when(!self.layout.narrow_content(), |panel| {
-                                panel.h(px(summary_height))
-                            }),
-                    ),
+                self.about_panel(p)
+                    .overflow_hidden()
+                    .child(self.about_overview(p, cx))
+                    .child(self.about_updates(p, cx)),
             )
-            .child(self.about_debug(p, cx))
-            .child(fixture_evidence::anchor(
-                "about-notices",
-                self.about_panel(width, heading, list.into_any_element(), p),
-            ))
             .children(self.about_action_error.clone().map(|error| {
                 div()
                     .text_size(px(12.))
@@ -1421,6 +1000,12 @@ impl Workspace {
                         self.tr("about.actionFailed")
                     )))
             }))
+            .child(self.about_diagnostics(p, cx))
+            .child(self.about_debug(p, cx))
+            .child(fixture_evidence::anchor(
+                "about-notices",
+                self.about_panel(p).child(heading).child(list),
+            ))
             .into_any_element()
     }
 

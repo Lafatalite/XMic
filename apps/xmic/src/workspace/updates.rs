@@ -700,16 +700,13 @@ impl Workspace {
         let mut body = div()
             .w_full()
             .flex_none()
+            .border_t_1()
+            .border_color(rgb(p.line))
             .flex()
             .flex_col()
             .gap(px(12.))
-            .p(px(14.));
-        let version = format!(
-            "{}: v{} · {}",
-            self.tr("updater.currentVersion"),
-            env!("CARGO_PKG_VERSION"),
-            self.tr(&format!("updater.distributions.{}", updater.distribution))
-        );
+            .px(px(20.))
+            .py(px(16.));
         let details = div()
             .min_w_0()
             .flex_1()
@@ -718,16 +715,19 @@ impl Workspace {
             .gap(px(4.))
             .child(
                 div()
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .child(fixture_evidence::text(version)),
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight(670.))
+                    .child(fixture_evidence::text(self.tr("updater.title"))),
             )
             .child(
                 div()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
                     .text_color(rgb(if updater.check.error.is_some() {
                         p.danger
                     } else {
-                        p.secondary
+                        p.muted
                     }))
                     .child(fixture_evidence::text(self.tr(status_key(updater)))),
             );
@@ -754,7 +754,29 @@ impl Workspace {
                 .flex_wrap()
                 .items_center()
                 .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(34.))
+                        .rounded(px(10.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(p.nav_active_bg))
+                        .child(self.icon("refresh-cw", 17., p.accent)),
+                )
                 .child(details)
+                .child(self.button(
+                    "updater-advanced",
+                    format!(
+                        "{} {}",
+                        if self.updater_advanced { "−" } else { "+" },
+                        self.tr("updater.advanced")
+                    ),
+                    Action::UpdateAdvanced,
+                    p,
+                    cx,
+                ))
                 .child(check),
         );
         if let Some(available) = available {
@@ -847,80 +869,34 @@ impl Workspace {
                     .child(fixture_evidence::text(self.tr("updater.failedTargets"))),
             );
         }
-        body = body.child(self.file_update_editor(p, cx));
-        body = body.child(self.button(
-            "updater-advanced",
-            format!(
-                "{} {}",
-                if self.updater_advanced { "−" } else { "+" },
-                self.tr("updater.advanced")
-            ),
-            Action::UpdateAdvanced,
-            p,
-            cx,
-        ));
+        if updater.transfer.task.is_some() {
+            body = body.child(self.file_update_editor(p, cx));
+        }
         if self.updater_advanced {
             body = body.child(
-                div()
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .pt(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(self.direct_file_editor(p, cx))
-                    .child(self.button(
-                        "updater-automatic",
-                        self.tr("updater.automatic"),
-                        Action::UpdateStartup(!updater.preferences.check_on_startup),
-                        p,
-                        cx,
-                    ))
-                    .child(self.update_address_editor(UpdateAddress::Manifest, p, cx))
-                    .child(self.update_proxy_editor(p, cx)),
+                self.reveal(
+                    div()
+                        .border_t_1()
+                        .border_color(rgb(p.line))
+                        .pt(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(self.direct_file_editor(p, cx))
+                        .child(self.button(
+                            "updater-automatic",
+                            self.tr("updater.automatic"),
+                            Action::UpdateStartup(!updater.preferences.check_on_startup),
+                            p,
+                            cx,
+                        ))
+                        .child(self.update_address_editor(UpdateAddress::Manifest, p, cx))
+                        .child(self.update_proxy_editor(p, cx)),
+                    "update-advanced-options",
+                ),
             );
         }
-        fixture_evidence::anchor(
-            "about-updates",
-            div()
-                .w_full()
-                .flex_none()
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgb(p.line))
-                .rounded(px(9.))
-                .bg(rgb(p.surface))
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(12.))
-                        .border_b_1()
-                        .border_color(rgb(p.line))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(self.icon("rotate-ccw", 18., p.accent))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight(650.))
-                                        .child(fixture_evidence::text(self.tr("updater.title"))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(p.muted))
-                                        .child(fixture_evidence::text(self.tr("updater.subtitle"))),
-                                ),
-                        ),
-                )
-                .child(body),
-        )
+        fixture_evidence::anchor("about-updates", body)
     }
 
     pub fn update_confirmation_result(&mut self, success: bool, cx: &mut Context<Self>) {

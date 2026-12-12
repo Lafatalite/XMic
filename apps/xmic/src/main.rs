@@ -214,6 +214,12 @@ fn run() -> Result<(), String> {
         .with_assets(assets::Assets)
         .run(move |cx| {
             let mut confirmation_writer = startup_confirmation;
+            let mut workspace_size = size(px(1120.), px(760.));
+            if let Some(display) = cx.primary_display() {
+                let screen = display.bounds().size;
+                workspace_size.width = workspace_size.width.min(screen.width - px(48.)).max(px(720.));
+                workspace_size.height = workspace_size.height.min(screen.height - px(100.)).max(px(520.));
+            }
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -224,7 +230,7 @@ fn run() -> Result<(), String> {
                         }),
                         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                             None,
-                            size(px(800.), px(600.)),
+                            workspace_size,
                             cx,
                         ))),
                         window_min_size: Some(size(px(720.), px(520.))),

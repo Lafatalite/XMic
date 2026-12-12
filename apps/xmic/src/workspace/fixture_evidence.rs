@@ -111,9 +111,6 @@ pub(super) fn chart(bounds: Bounds<Pixels>, window: &Window) {
         window,
     );
 }
-pub(super) fn paint(id: &str, bounds: Bounds<Pixels>, window: &Window) {
-    record(json!({"category":"paint","id":id}), bounds, window);
-}
 pub(super) fn finish() {
     FRAME.with_borrow(|frame| {
         if let Some(output) = &frame.output {

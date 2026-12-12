@@ -1,12 +1,12 @@
-//! Dimensions and colors from the 4053f5e desktop design.
+//! Shared layout, typography and color tokens for the XMic workspace.
 use gpui::{BoxShadow, point, px, rgba};
 
 pub const UI_FONT: &str = "Segoe UI Variable Text";
-pub const MONO_FONT: &str = "JetBrains Mono";
+pub const MONO_FONT: &str = "Cascadia Mono";
 const CJK_HEADING_FONT: &str = "Microsoft YaHei";
 
 pub fn heading_font(text: &str) -> &'static str {
-    // Chromium resolves these headings to YaHei. Keep mixed-script copy on the UI font.
+    // Keep mixed-script headings on the UI font for consistent Latin metrics.
     if !text.is_empty()
         && text
             .chars()
@@ -20,46 +20,34 @@ pub fn heading_font(text: &str) -> &'static str {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ShellLayout {
-    pub sidebar_width: f32,
-    pub compact: bool,
     pub short: bool,
     pub page_padding: f32,
     pub page_top: f32,
-    pub page_bottom: f32,
     pub content_width: f32,
-    pub section_gap: f32,
-    pub section_padding: f32,
 }
+
 impl ShellLayout {
     pub fn new(width: f32, height: f32) -> Self {
-        let compact = width <= 750.;
-        let intermediate = width <= 920.;
-        let sidebar_width = if compact {
-            64.
-        } else if intermediate {
-            172.
-        } else {
-            212.
-        };
-        let page_padding = if intermediate { 14. } else { 20. };
+        let page_padding = if width < 900. { 16. } else { 26. };
         Self {
-            sidebar_width,
-            compact,
             short: height <= 640.,
             page_padding,
-            page_top: if intermediate { 14. } else { 18. },
-            page_bottom: if intermediate { 22. } else { 26. },
-            // The historical scroller reserves a stable nine-pixel gutter.
-            content_width: (width - sidebar_width - page_padding * 2. - 9.).clamp(0., 1180.),
-            section_gap: if intermediate { 26. } else { 36. },
-            section_padding: if intermediate { 22. } else { 30. },
+            page_top: if height <= 640. { 14. } else { 22. },
+            content_width: (width - page_padding * 2.).clamp(0., 1180.),
         }
     }
     pub fn narrow_content(self) -> bool {
-        self.content_width <= 580.
+        self.content_width <= 740.
     }
     pub fn medium_content(self) -> bool {
-        self.content_width <= 820.
+        self.content_width <= 930.
+    }
+    pub fn editor_width(self) -> f32 {
+        if self.medium_content() {
+            self.content_width
+        } else {
+            self.content_width - 248.
+        }
     }
 }
 
@@ -75,7 +63,7 @@ pub enum NoticeTone {
 pub struct Palette {
     pub dark: bool,
     pub bg: u32,
-    pub sidebar: u32,
+    pub chrome: u32,
     pub surface: u32,
     pub raised: u32,
     pub strong: u32,
@@ -100,30 +88,31 @@ pub struct Palette {
     pub danger_button_hover_surface: u32,
     pub popover: u32,
     pub nav_active_bg: u32,
-    pub nav_active_border: u32,
+    pub switch_off: u32,
 }
 impl Palette {
     pub fn new(dark: bool) -> Self {
         if dark {
             Self {
                 dark,
-                bg: 0x0b0f17,
-                sidebar: 0x0e141f,
-                surface: 0x131b29,
-                raised: 0x192335,
-                strong: 0x202d42,
-                line: 0x233046,
-                line_strong: 0x314361,
-                text: 0xf1f5f9,
-                secondary: 0xcbd5e1,
-                muted: 0x7e91ab,
-                accent: 0x38bdf8,
-                accent_strong: 0x0ea5e9,
-                accent_ink: 0x06131f,
-                accent_border: 0x1d6fa5,
-                switch_on: 0x0c4a6e,
-                cyan: 0x34d399,
-                amber: 0xfbbf24,
+                bg: 0x111219,
+                chrome: 0x191a24,
+                surface: 0x1d1f2b,
+                raised: 0x242635,
+                strong: 0x303346,
+                line: 0x303243,
+                line_strong: 0x44475c,
+                text: 0xf5f5fc,
+                secondary: 0xd5d6e9,
+                muted: 0xa0a3bc,
+                accent: 0xb2a4ff,
+                accent_strong: 0xc3baff,
+                accent_ink: 0x1d1543,
+                accent_border: 0x7766cb,
+                switch_on: 0x8471f5,
+                switch_off: 0x50536a,
+                cyan: 0x55dfc4,
+                amber: 0xffbf69,
                 danger: 0xf87171,
                 danger_button_border: 0x9f4d47,
                 danger_button_text: 0xffe1de,
@@ -131,30 +120,30 @@ impl Palette {
                 danger_button_hover_border: 0xc96058,
                 danger_button_hover_text: 0xffffff,
                 danger_button_hover_surface: 0x47211e,
-                popover: 0x202d42,
-                nav_active_bg: 0x38bdf81f,
-                nav_active_border: 0x38bdf847,
+                popover: 0x292b3c,
+                nav_active_bg: 0xa18aff24,
             }
         } else {
             Self {
                 dark,
-                bg: 0xf1f5f9,
-                sidebar: 0xe2e8f0,
+                bg: 0xf4f5fa,
+                chrome: 0xffffff,
                 surface: 0xffffff,
-                raised: 0xf8fafc,
-                strong: 0xe2e8f0,
-                line: 0xcbd5e1,
-                line_strong: 0x94a3b8,
-                text: 0x0f172a,
-                secondary: 0x334155,
-                muted: 0x64748b,
-                accent: 0x0284c7,
-                accent_strong: 0x0369a1,
+                raised: 0xf8f9fc,
+                strong: 0xe9ebf5,
+                line: 0xe4e6f0,
+                line_strong: 0xced2e1,
+                text: 0x1d2037,
+                secondary: 0x3f455f,
+                muted: 0x69708b,
+                accent: 0x624cde,
+                accent_strong: 0x523cc5,
                 accent_ink: 0xffffff,
-                accent_border: 0x38bdf8,
-                switch_on: 0x0284c7,
-                cyan: 0x059669,
-                amber: 0xd97706,
+                accent_border: 0xa99df4,
+                switch_on: 0x6954ea,
+                switch_off: 0xa5abc0,
+                cyan: 0x007f71,
+                amber: 0xac6212,
                 danger: 0xdc2626,
                 danger_button_border: 0xf87171,
                 danger_button_text: 0x991b1b,
@@ -163,8 +152,7 @@ impl Palette {
                 danger_button_hover_text: 0x7f1d1d,
                 danger_button_hover_surface: 0xfecaca,
                 popover: 0xffffff,
-                nav_active_bg: 0x0284c71f,
-                nav_active_border: 0x0284c759,
+                nav_active_bg: 0x6d52ff19,
             }
         }
     }
@@ -182,9 +170,9 @@ impl Palette {
     }
     pub fn surface_shadow(self) -> BoxShadow {
         BoxShadow {
-            color: rgba(if self.dark { 0x00000038 } else { 0x0f172a0f }).into(),
-            offset: point(px(0.), px(if self.dark { 6. } else { 4. })),
-            blur_radius: px(if self.dark { 20. } else { 14. }),
+            color: rgba(if self.dark { 0x08061228 } else { 0x23205e0a }).into(),
+            offset: point(px(0.), px(3.)),
+            blur_radius: px(12.),
             spread_radius: px(0.),
         }
     }
@@ -211,35 +199,15 @@ mod tests {
     }
 
     #[test]
-    fn shell_matches_inclusive_legacy_window_edges() {
-        for (width, expected) in [
-            (720., 64.),
-            (749., 64.),
-            (750., 64.),
-            (751., 172.),
-            (919., 172.),
-            (920., 172.),
-            (921., 212.),
-            (1280., 212.),
-        ] {
-            assert_eq!(
-                ShellLayout::new(width, 650.).sidebar_width,
-                expected,
-                "width {width}"
-            );
-        }
-        assert!(ShellLayout::new(800., 639.).short);
-        assert!(ShellLayout::new(800., 640.).short);
-        assert!(!ShellLayout::new(800., 641.).short);
-    }
-    #[test]
-    fn content_thresholds_include_padding_and_stable_scroll_gutter() {
-        assert_eq!(ShellLayout::new(800., 600.).content_width, 591.);
-        assert_eq!(ShellLayout::new(720., 520.).content_width, 619.);
-        assert_eq!(ShellLayout::new(1280., 800.).content_width, 1019.);
-        assert!(ShellLayout::new(789., 650.).narrow_content());
-        assert!(!ShellLayout::new(790., 650.).narrow_content());
-        assert!(ShellLayout::new(1081., 650.).medium_content());
-        assert!(!ShellLayout::new(1082., 650.).medium_content());
+    fn workspace_fills_small_windows_and_caps_wide_layouts() {
+        let small = ShellLayout::new(720., 520.);
+        assert_eq!(small.content_width, 688.);
+        assert_eq!(small.editor_width(), small.content_width);
+        assert!(small.short && small.narrow_content());
+        let desktop = ShellLayout::new(1120., 760.);
+        assert_eq!(desktop.content_width, 1068.);
+        assert_eq!(desktop.editor_width(), 820.);
+        assert!(!desktop.medium_content());
+        assert_eq!(ShellLayout::new(1920., 1080.).content_width, 1180.);
     }
 }

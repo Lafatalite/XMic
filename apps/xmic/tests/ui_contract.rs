@@ -31,6 +31,8 @@ fn static_native_labels_resolve_in_both_languages() {
     let source = [
         include_str!("../src/workspace.rs"),
         include_str!("../src/workspace/monitor_routing.rs"),
+        include_str!("../src/workspace/chrome.rs"),
+        include_str!("../src/workspace/scope.rs"),
         include_str!("../src/workspace/about.rs"),
         include_str!("../src/workspace/updates.rs"),
     ]

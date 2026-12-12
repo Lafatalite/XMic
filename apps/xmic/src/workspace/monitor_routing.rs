@@ -1,4 +1,4 @@
-//! Monitor and Routing composition from the immutable 4053f5e JSX/CSS.
+//! Live signal monitoring, module shortcuts and device routing.
 use super::route_presentation::{
     effective_virtual_mode, known_cable_offline, physical_capture_options, trusted_pair,
 };
@@ -39,97 +39,14 @@ fn route_tile_value_style(label: &str, value: &str, language: Language) -> (Font
 }
 
 impl Workspace {
-    fn monitor_columns(&self) -> (f32, f32) {
-        if self.layout.narrow_content() {
-            return (self.layout.content_width, self.layout.content_width);
-        }
-        let available = self.layout.content_width - 14.;
-        let (ratio, minimum) = if self.layout.medium_content() {
-            (0.85 / 2.2, 205_f32)
-        } else {
-            (0.9 / 2.45, 245_f32)
-        };
-        let right = (available * ratio).max(minimum);
-        (available - right, right)
-    }
     fn panel_width(&self, title: &str) -> f32 {
-        if title == "views.monitor.telemetryTitle" {
-            self.monitor_columns().0
-        } else if title == "views.monitor.snapshotTitle" {
-            self.monitor_columns().1
-        } else if title.starts_with("views.routing.")
+        if title.starts_with("views.routing.")
             && title != "views.routing.active"
             && !self.layout.narrow_content()
         {
             (self.layout.content_width - 14.) / 2.
         } else {
             self.layout.content_width
-        }
-    }
-    fn wrapped_lines(&self, text: &str, width: f32, size: f32, cx: &Context<Self>) -> usize {
-        let fragments = [LineFragment::text(text)];
-        1 + cx
-            .text_system()
-            .line_wrapper(font(UI_FONT), px(size))
-            .wrap_line(&fragments, px(width.max(1.)))
-            .count()
-    }
-    fn monitor_heights(&self, status: &EngineStatus, cx: &Context<Self>) -> (f32, f32) {
-        let (left, right) = self.monitor_columns();
-        let snapshot_heading = 38.
-            + 16.
-                * self.wrapped_lines(
-                    &self.tr("views.monitor.snapshotSubtitle"),
-                    right - 65.,
-                    12.,
-                    cx,
-                ) as f32;
-        let state =
-            62. + 15. * self.wrapped_lines(&self.reason_label(status), right - 30., 11., cx) as f32;
-        let snapshot = 2. + snapshot_heading.max(46.) + state.max(68.) + 217.;
-        let mut used = 0.;
-        let mut rows = 1;
-        for label in [
-            "views.monitor.vadLegend",
-            "views.monitor.attenuationLegend",
-            "views.monitor.gateWindow",
-        ] {
-            let width = self.text_width(&self.tr(label), 12., 400., false, cx) + 15.;
-            let gap = if used == 0. { 0. } else { 14. };
-            if used + gap + width > left - 30. && used > 0. {
-                rows += 1;
-                used = width;
-            } else {
-                used += gap + width;
-            }
-        }
-        let legend = (13. + rows as f32 * 16. + (rows - 1) as f32 * 6.).max(30.);
-        let state_label = self.tr(&format!(
-            "engineStates.{}",
-            serde_json::to_value(status.state)
-                .unwrap()
-                .as_str()
-                .unwrap()
-        ));
-        let heading_width = left - 65. - self.text_width(&state_label, 11., 650., true, cx) - 39.;
-        let telemetry_heading = (38.
-            + 16.
-                * self.wrapped_lines(
-                    &self.tr("views.monitor.telemetrySubtitle"),
-                    heading_width,
-                    12.,
-                    cx,
-                ) as f32)
-            .max(46.);
-        let telemetry = 2.
-            + telemetry_heading
-            + ((left - 2.) / 2.).max(if self.layout.short { 96. } else { 124. })
-            + legend
-            + 54.;
-        if self.layout.narrow_content() {
-            (telemetry, snapshot)
-        } else {
-            (telemetry.max(snapshot), telemetry.max(snapshot))
         }
     }
     pub(super) fn text_width(
@@ -225,28 +142,7 @@ impl Workspace {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let trailing_width = if trailing.is_some() {
-            if title == "views.monitor.telemetryTitle" {
-                let state = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| {
-                        self.tr(&format!(
-                            "engineStates.{}",
-                            serde_json::to_value(s.engine.state)
-                                .unwrap()
-                                .as_str()
-                                .unwrap()
-                        ))
-                    })
-                    .unwrap_or_default();
-                self.text_width(&state, 11., 650., true, cx) + 30.
-            } else {
-                29.
-            }
-        } else {
-            0.
-        };
+        let trailing_width = if trailing.is_some() { 29. } else { 0. };
         let text_width = self.panel_width(title)
             - 2.
             - 28.
@@ -266,22 +162,18 @@ impl Workspace {
             };
         div()
             .flex_none()
-            .min_h(px(46.))
+            .min_h(px(58.))
             .px(px(14.))
-            .py(px(9.))
+            .py(px(14.))
             .flex()
             .items_center()
             .gap(px(9.))
-            .border_b_1()
-            .border_color(rgb(p.line))
             .child(
                 div()
                     .size(px(26.))
                     .flex_none()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(p.line_strong))
-                    .bg(rgb(p.bg))
+                    .rounded(px(8.))
+                    .bg(rgba(p.nav_active_bg))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -299,13 +191,13 @@ impl Workspace {
                         self.clipped_line(
                             panel_title,
                             text_width,
-                            14.,
+                            15.,
                             670.,
                             title_font,
                             p.text,
                             cx,
                         )
-                        .line_height(px(18.)),
+                        .line_height(px(20.)),
                     )
                     .child(
                         div()
@@ -341,26 +233,15 @@ impl Workspace {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let shadow = if title.starts_with("views.routing.") && !p.dark {
-            // The GPUI blur kernel renders the legacy light shadow darker at the same alpha.
-            BoxShadow {
-                color: rgba(0x0f172a0b).into(),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(14.),
-                spread_radius: px(0.),
-            }
-        } else {
-            p.surface_shadow()
-        };
         div()
             .w(px(self.panel_width(title)))
             .min_w_0()
             .flex_none()
-            .rounded(px(12.))
+            .rounded(px(16.))
             .border_1()
             .border_color(rgb(p.line))
             .bg(rgb(p.surface))
-            .shadow(vec![shadow])
+            .shadow(vec![p.surface_shadow()])
             .flex()
             .flex_col()
             .child(self.panel_heading(icon, title, subtitle, trailing, p, cx))
@@ -424,149 +305,12 @@ impl Workspace {
             })
             .unwrap_or_else(|| self.tr("status.noReason"))
     }
-    fn signal_readout(
-        &self,
-        label: &str,
-        value: String,
-        color: u32,
-        first: bool,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        div()
-            .min_w_0()
-            .px(px(12.))
-            .py(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .when(!first, |cell| cell.border_l_1().border_color(rgb(p.line)))
-            .child(
-                self.clipped_line(
-                    self.tr(label),
-                    (self.monitor_columns().0 - 2.) / 3. - 24. - if first { 0. } else { 1. },
-                    12.,
-                    400.,
-                    UI_FONT,
-                    p.muted,
-                    cx,
-                )
-                .line_height(px(16.)),
-            )
-            .child(
-                div()
-                    .font_family(MONO_FONT)
-                    .text_size(px(15.))
-                    .line_height(px(19.))
-                    .font_weight(FontWeight(670.))
-                    .text_color(rgb(color))
-                    .child(fixture_evidence::text(value)),
-            )
-    }
-    fn chart(&self, active: bool, p: Palette) -> AnyElement {
-        let values = if active {
-            self.telemetry.clone()
+    fn route_gap(&self) -> f32 {
+        if self.layout.medium_content() {
+            9.
         } else {
-            VecDeque::new()
-        };
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                fixture_evidence::chart(bounds, window);
-                let width = f32::from(bounds.size.width);
-                let height = f32::from(bounds.size.height);
-                for row in 1..4 {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(
-                                bounds.origin.x,
-                                bounds.origin.y + px((height / 4. * row as f32).round()),
-                            ),
-                            size(bounds.size.width, px(1.)),
-                        ),
-                        rgb(p.line),
-                    ));
-                }
-                for col in 1..8 {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(
-                                bounds.origin.x + px((width / 8. * col as f32).round()),
-                                bounds.origin.y,
-                            ),
-                            size(px(1.), bounds.size.height),
-                        ),
-                        rgb(p.line),
-                    ));
-                }
-                if values.is_empty() {
-                    let mut x = 0.;
-                    while x < width {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(
-                                    bounds.origin.x + px(x),
-                                    bounds.origin.y + px((height / 2.).floor()),
-                                ),
-                                size(px(5_f32.min(width - x)), px(1.)),
-                            ),
-                            rgb(p.line_strong),
-                        ));
-                        x += 12.;
-                    }
-                    return;
-                }
-                let step = width / 71.;
-                for (i, (_, _, open)) in values.iter().enumerate() {
-                    if *open {
-                        let left = (i as f32 * step - step / 2.).max(0.);
-                        let right = (i as f32 * step + step / 2.).min(width);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(left), bounds.origin.y),
-                                size(px(right - left), bounds.size.height),
-                            ),
-                            rgba(if p.dark { 0xfbbf2424 } else { 0xd9770621 }),
-                        ));
-                    }
-                }
-                for (color, series) in [(p.accent, 0), (p.cyan, 1)] {
-                    let mut path = PathBuilder::stroke(px(1.75));
-                    for (i, (vad, db, _)) in values.iter().enumerate() {
-                        let n = if series == 0 { *vad } else { db.abs() / 36. };
-                        let xy = point(
-                            bounds.origin.x + px(i as f32 * step),
-                            bounds.origin.y + px(height * (1. - n.clamp(0., 1.))),
-                        );
-                        if i == 0 {
-                            path.move_to(xy);
-                        } else {
-                            path.line_to(xy);
-                        }
-                    }
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, rgb(color));
-                    }
-                }
-                let x = telemetry_terminal_x(values.len(), width).unwrap();
-                // Canvas drawLine leaves its stroke width for the terminal;
-                // a single sample returns before changing the one-pixel width.
-                let terminal_width = if values.len() >= 2 { 1.75 } else { 1. };
-                let mut terminal = PathBuilder::stroke(px(terminal_width));
-                terminal.move_to(point(bounds.origin.x + px(x), bounds.origin.y));
-                terminal.line_to(point(bounds.origin.x + px(x), bounds.bottom()));
-                if let Ok(terminal) = terminal.build() {
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        window.paint_path(terminal, rgb(p.muted));
-                    });
-                }
-            },
-        )
-        .w_full()
-        .flex_1()
-        .min_h(px(if self.layout.short { 96. } else { 124. }))
-        .bg(rgb(p.bg))
-        .into_any_element()
+            15.
+        }
     }
     fn route_node(
         &self,
@@ -577,127 +321,56 @@ impl Workspace {
         p: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let node_width = if self.layout.narrow_content() {
-            self.layout.content_width - 30.
-        } else {
-            (self.layout.content_width - 106.) / 3.1
-                * if label == "views.monitor.processor" {
-                    0.85
-                } else if label == "views.monitor.outputDestination" {
-                    1.
-                } else {
-                    1.25
-                }
-        };
-        let copy_width = node_width - 56.;
-        let radius = px(7.);
-        let accent_width = px(3.);
-        div()
+        let compact = self.layout.medium_content();
+        // Four equal columns share the space left by the frame, plus sign and arrows.
+        let column =
+            (self.layout.content_width - 34. - 14. - 2. * 16. - 6. * self.route_gap()) / 4.;
+        let width = if compact { column } else { column - 32. - 9. };
+        let copy = div()
             .min_w_0()
-            .min_h(px(40.))
-            .px(px(10.))
-            .py(px(6.))
-            .border_1()
-            .border_l(accent_width)
-            .border_color(rgba(0x00000000))
-            .rounded(radius)
-            .bg(rgb(p.bg))
-            .relative()
+            .flex_1()
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                // The canvas measures the content box; the source accent is the rounded
-                // three-pixel left border, including the one-pixel top and bottom borders.
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let border = Bounds::new(
-                            bounds.origin - point(accent_width, px(1.)),
-                            bounds.size + size(accent_width + px(1.), px(2.)),
-                        );
-                        fixture_evidence::paint(
-                            "route-node-accent",
-                            Bounds::new(border.origin, size(accent_width, border.size.height)),
-                            window,
-                        );
-                        window.paint_quad(quad(
-                            border,
-                            radius,
-                            rgba(0x00000000),
-                            Edges {
-                                left: accent_width,
-                                ..Edges::all(px(1.))
-                            },
-                            rgb(p.line),
-                            BorderStyle::Solid,
-                        ));
-                        let mut accent = quad(
-                            border,
-                            radius,
-                            rgba(0x00000000),
-                            px(0.),
-                            rgb(tone),
-                            BorderStyle::Solid,
-                        );
-                        accent.border_widths.left = accent_width;
-                        window.paint_quad(accent);
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .flex_col()
+            .gap(px(3.))
             .child(
                 div()
-                    .size(px(24.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.icon(icon, if icon == "audio-waveform" { 17. } else { 16. }, tone)),
+                    .truncate()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(p.muted))
+                    .child(fixture_evidence::text(self.tr(label))),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .w(px(copy_width))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
+            .child(self.clipped_line(value.clone(), width, 12.5, 600., UI_FONT, p.text, cx));
+        div().flex_1().min_w_0().child(
+            div()
+                .id(SharedString::from(label.to_owned()))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .when(!compact, |node| {
+                    node.child(
                         div()
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(self.tr(label))),
+                            .flex_none()
+                            .size(px(32.))
+                            .rounded(px(10.))
+                            .bg(rgba((tone << 8) | 0x19))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.icon(icon, 17., tone)),
                     )
-                    .child(
-                        self.clipped_line(value, copy_width, 12., 640., UI_FONT, p.text, cx)
-                            .line_height(px(16.)),
-                    ),
-            )
+                })
+                .child(copy)
+                .tooltip(move |_, cx| {
+                    cx.new(|_| HelpTooltip {
+                        text: value.clone().into(),
+                        p,
+                    })
+                    .into()
+                }),
+        )
     }
-    fn quick_control(
-        &self,
-        key: &str,
-        name: &str,
-        description: &str,
-        icon: &str,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let tile_width = if self.layout.narrow_content() {
-            self.layout.content_width - 26.
-        } else if self.layout.medium_content() {
-            if matches!(key, "vadGate" | "limiter") {
-                (self.layout.content_width - 36.) / 2.
-            } else {
-                (self.layout.content_width - 46.) / 3.
-            }
-        } else {
-            (self.layout.content_width - 66.) / 5.
-        };
-        let copy_width = tile_width - 77.;
+    fn quick_control(&self, key: &str, name: &str, p: Palette, cx: &Context<Self>) -> Div {
         let path = format!("/dsp/{key}/enabled");
         let locked = key == "limiter";
         let enabled = locked
@@ -706,7 +379,9 @@ impl Workspace {
                 .pointer(&path)
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let disabled = !locked && self.action_disabled(&Action::Set(path.clone(), json!(!enabled)));
+        let action = Action::Set(path, json!(!enabled));
+        let copy = processing_stage_copy_key(key);
+        let description = self.tr(&format!("views.monitor.{copy}QuickDescription"));
         let open = self
             .control(
                 format!("open-module-{key}"),
@@ -714,615 +389,349 @@ impl Workspace {
                 p,
                 cx,
             )
+            .flex_1()
             .min_w_0()
-            .min_h(px(66.))
-            .p(px(10.))
             .flex()
-            .items_center()
-            .gap(px(8.))
+            .flex_col()
+            .justify_between()
+            .gap(px(9.))
+            .p(px(if self.layout.medium_content() {
+                11.
+            } else {
+                14.
+            }))
+            .rounded(px(15.))
             .hover(|style| style.bg(rgb(p.raised)))
+            .child(self.module_icon(key, p))
             .child(
                 div()
-                    .size(px(26.))
-                    .flex_none()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(rgb(if enabled {
-                        p.accent_border
-                    } else {
-                        p.line_strong
-                    }))
-                    .bg(rgb(p.surface))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.icon(icon, 15., if enabled { p.accent } else { p.muted })),
-            )
-            .child(
-                div()
-                    .w(px(copy_width))
-                    .flex_none()
-                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        self.clipped_line(
-                            name.to_owned(),
-                            copy_width,
-                            13.,
-                            670.,
-                            UI_FONT,
-                            p.text,
-                            cx,
-                        )
-                        .line_height(px(17.)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight(670.))
+                                    .child(fixture_evidence::text(name.to_owned())),
+                            )
+                            .child(self.icon("chevron-right", 14., p.muted)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(rgb(p.muted))
-                            .child(fixture_evidence::text(self.tr(description))),
+                            .child(fixture_evidence::text(
+                                self.tr(&format!("dsp.{copy}Subtitle")),
+                            )),
                     ),
             )
-            .child(self.icon("chevron-right", 13., p.muted));
-        let mut action = div()
-            .min_w_0()
-            .px(px(11.))
-            .py(px(7.))
-            .border_t_1()
-            .border_color(rgb(p.line))
-            .bg(rgb(p.surface))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.))
-            .child(
-                self.clipped_line(
-                    self.tr(if locked {
-                        "views.monitor.alwaysEnabled"
-                    } else if enabled {
-                        "views.monitor.moduleEnabled"
-                    } else {
-                        "views.monitor.moduleDisabled"
-                    }),
-                    tile_width - 30. - if locked { 30. } else { 34. },
-                    11.,
-                    650.,
-                    MONO_FONT,
-                    if enabled { p.accent } else { p.muted },
-                    cx,
-                )
-                .line_height(px(15.)),
-            );
-        if locked {
-            action = action.child(
-                div()
-                    .w(px(30.))
-                    .h(px(20.))
-                    .flex_none()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(p.accent_border))
-                    .bg(rgb(p.bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.icon("lock-keyhole", 12., p.accent)),
-            );
-        } else {
-            let dependency = if key == "rnnoise" && disabled && self.pending.is_none() {
-                Some("views.monitor.rnnoiseRequiredByVad")
-            } else if key == "vadGate" && disabled && self.pending.is_none() {
-                Some("views.monitor.vadRequiresRnnoise")
-            } else {
-                None
-            };
-            let mut switch = self
-                .control(
-                    format!("quick-toggle-{key}"),
-                    Action::Set(path, json!(!enabled)),
+            .tooltip(move |_, cx| {
+                cx.new(|_| HelpTooltip {
+                    text: description.clone().into(),
                     p,
-                    cx,
-                )
-                .relative()
-                .w(px(34.))
-                .h(px(18.))
-                .flex_none()
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgb(if enabled { p.accent } else { p.line_strong }))
-                .bg(rgb(if enabled { p.switch_on } else { p.raised }))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(3.))
-                        .left(px(if enabled { 19. } else { 3. }))
-                        .size(px(10.))
-                        .rounded_full()
-                        .bg(rgb(if enabled { 0xffffff } else { p.muted })),
-                );
-            if let Some(help) = dependency {
-                let text = self.tr(help);
-                switch = switch.tooltip(move |_, cx| {
-                    cx.new(|_| HelpTooltip {
-                        text: text.clone().into(),
-                        p,
-                    })
-                    .into()
-                });
-            }
-            action = action.child(switch);
-        }
-        div()
+                })
+                .into()
+            });
+        let mut card = div()
+            .relative()
             .min_w_0()
-            .rounded(px(9.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(if enabled { p.accent_border } else { p.line }))
-            .bg(rgb(p.bg))
             .flex()
             .flex_col()
-            .child(div().flex_1().flex().flex_col().child(open.flex_1()))
-            .child(action)
+            .bg(rgb(p.surface))
+            .shadow(vec![p.surface_shadow()])
+            .rounded(px(16.))
+            .border_1()
+            .border_color(rgb(p.line))
+            .hover(|style| style.border_color(rgb(p.accent_border)))
+            .child(open);
+        let slot = div()
+            .absolute()
+            .block_mouse_except_scroll()
+            .top(px(if self.layout.medium_content() {
+                15.
+            } else {
+                18.
+            }))
+            .right(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(39.))
+            .h(px(26.));
+        if locked {
+            let hint = self.tr("views.monitor.alwaysEnabled");
+            card = card.child(
+                slot.id("limiter-lock")
+                    .child(self.icon("lock-keyhole", 15., p.muted))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| HelpTooltip {
+                            text: hint.clone().into(),
+                            p,
+                        })
+                        .into()
+                    }),
+            );
+        } else {
+            let hint = if self.action_disabled(&action)
+                && self.pending.is_none()
+                && key == "rnnoise"
+            {
+                self.tr("views.monitor.rnnoiseRequiredByVad")
+            } else if self.action_disabled(&action) && self.pending.is_none() && key == "vadGate" {
+                self.tr("views.monitor.vadRequiresRnnoise")
+            } else {
+                self.tr(if enabled {
+                    "views.monitor.moduleEnabled"
+                } else {
+                    "views.monitor.moduleDisabled"
+                })
+            };
+            card = card.child(
+                slot.child(
+                    self.control(format!("quick-toggle-{key}"), action, p, cx)
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.switch_track(enabled, p))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| HelpTooltip {
+                                text: hint.clone().into(),
+                                p,
+                            })
+                            .into()
+                        }),
+                ),
+            );
+        }
+        card
     }
+
     pub(super) fn monitor(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
-        let status = self
-            .snapshot
-            .as_ref()
-            .map(|s| s.engine.clone())
-            .unwrap_or_else(|| EngineStatus::bootstrap(vec![]));
+        let status = &self.snapshot.as_ref().expect("loaded workspace").engine;
         let m = &status.metrics;
         let active = status.session_active();
-        let state = self.tr(&format!(
-            "engineStates.{}",
-            serde_json::to_value(status.state)
+        let live = |value: String| if active { value } else { "—".into() };
+        let boolean = |value: Option<bool>, yes: &str, no: &str| {
+            live(
+                value
+                    .map(|v| self.tr(if v { yes } else { no }))
+                    .unwrap_or_else(|| "—".into()),
+            )
+        };
+        let output = self.tr(&format!(
+            "engineOutputs.{}",
+            serde_json::to_value(status.output)
                 .unwrap()
                 .as_str()
                 .unwrap()
         ));
-        let live = div()
-            .flex_none()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .border_1()
-            .border_color(rgb(if active {
-                p.accent_border
-            } else {
-                p.line_strong
-            }))
-            .bg(rgb(p.bg))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .font_family(MONO_FONT)
-            .text_size(px(11.))
-            .line_height(px(15.))
-            .font_weight(FontWeight(650.))
-            .text_color(rgb(if active { p.accent } else { p.muted }))
-            .child(div().size(px(6.)).rounded_full().bg(rgb(if active {
-                p.accent
-            } else {
-                p.muted
-            })))
-            .child(fixture_evidence::text(state.clone()))
-            .into_any_element();
-        let legend = div()
-            .flex_none()
-            .min_h(px(30.))
-            .px(px(14.))
-            .py(px(6.))
-            .border_t_1()
-            .border_color(rgb(p.line))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(14.))
-            .gap_y(px(6.))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(rgb(p.muted))
-            .children(
-                [
-                    ("views.monitor.vadLegend", rgb(p.accent), 2.),
-                    ("views.monitor.attenuationLegend", rgb(p.cyan), 2.),
-                    (
-                        "views.monitor.gateWindow",
-                        if p.dark {
-                            rgb(0x80673c)
-                        } else {
-                            rgba(0xd9770666)
-                        },
-                        7.,
-                    ),
-                ]
-                .into_iter()
-                .map(|(label, color, height)| {
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(div().w(px(10.)).h(px(height)).bg(color))
-                        .child(fixture_evidence::text(self.tr(label)))
-                }),
-            );
-        let peak = |v: Option<f32>| {
-            v.map(|v| format!("{v:.1} dBFS"))
-                .unwrap_or_else(|| "--".into())
-        };
-        let telemetry = self
-            .page_panel(
-                "radio",
-                "views.monitor.telemetryTitle",
-                "views.monitor.telemetrySubtitle",
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.chart(active, p))
-                    .child(legend)
-                    .child(
-                        div()
-                            .flex_none()
-                            .grid()
-                            .grid_cols(3)
-                            .border_t_1()
-                            .border_color(rgb(p.line))
-                            .child(self.signal_readout(
-                                "views.monitor.inputPeak",
-                                peak(m.input_peak_dbfs),
-                                p.accent,
-                                true,
-                                p,
-                                cx,
-                            ))
-                            .child(self.signal_readout(
-                                "views.monitor.outputPeak",
-                                peak(m.output_peak_dbfs),
-                                p.cyan,
-                                false,
-                                p,
-                                cx,
-                            ))
-                            .child(self.signal_readout(
-                                "views.monitor.vadProbability",
-                                if active {
-                                    m.vad_probability
-                                        .map(|v| format!("{:.0}%", v * 100.))
-                                        .unwrap_or_else(|| "--".into())
-                                } else {
-                                    "--".into()
-                                },
-                                p.accent,
-                                false,
-                                p,
-                                cx,
-                            )),
-                    )
-                    .into_any_element(),
-                Some(live),
-                p,
-                cx,
-            )
-            .overflow_hidden();
-        let live_metric = |text: String| if active { text } else { "--".into() };
-        let boolean = |value: Option<bool>, on: &str, off: &str| {
-            value
-                .map(|v| self.tr(if v { on } else { off }))
-                .unwrap_or_else(|| "--".into())
-        };
-        let snapshot_rows = [
-            (
-                "views.monitor.pipelineLatency",
-                live_metric(format!("{:.0} ms", m.pipeline_latency_ms)),
-            ),
-            (
-                "views.monitor.calibration",
-                live_metric(self.tr(match m.host_delay_calibration_state {
-                    DelayCalibrationState::Calibrated => "dsp.diagnostics.calibrated",
-                    DelayCalibrationState::WarmingUp => "dsp.diagnostics.warming",
-                    _ => "dsp.diagnostics.waiting",
-                })),
-            ),
+        let load = self.tr(&format!(
+            "processingLoads.{}",
+            serde_json::to_value(m.processing_load_mode)
+                .unwrap()
+                .as_str()
+                .unwrap()
+        ));
+        let calibration = live(self.tr(match m.host_delay_calibration_state {
+            DelayCalibrationState::Calibrated => "dsp.diagnostics.calibrated",
+            DelayCalibrationState::WarmingUp => "dsp.diagnostics.warming",
+            _ => "dsp.diagnostics.waiting",
+        }));
+        let mut rows = vec![
+            ("status.output", output),
+            ("views.monitor.calibration", calibration),
             (
                 "views.monitor.gateState",
-                live_metric(boolean(
+                boolean(
                     m.vad_gate_open,
                     "dsp.diagnostics.open",
                     "dsp.diagnostics.closed",
-                )),
+                ),
             ),
             (
                 "views.monitor.echoGuard",
-                live_metric(boolean(
+                boolean(
                     m.echo_guard_active,
                     "dsp.diagnostics.active",
                     "dsp.diagnostics.idle",
-                )),
+                ),
             ),
-            (
-                "status.output",
-                self.tr(&format!(
-                    "engineOutputs.{}",
-                    serde_json::to_value(status.output)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                )),
-            ),
-            ("status.reason", self.reason_label(&status)),
-            (
-                "status.cpuLoad",
-                self.tr(&format!(
-                    "processingLoads.{}",
-                    serde_json::to_value(m.processing_load_mode)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                )),
-            ),
+            ("status.cpuLoad", live(load)),
         ];
-        let snapshot = self.page_panel(
-            "circle-gauge",
-            "views.monitor.snapshotTitle",
-            "views.monitor.snapshotSubtitle",
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_none()
-                        .min_h(px(68.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .border_b_1()
-                        .border_color(rgb(p.line))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .text_color(rgb(p.muted))
-                                .child(fixture_evidence::text(
-                                    self.tr("status.title").to_uppercase(),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .whitespace_nowrap()
-                                .font_family(heading_font(&state))
-                                .text_size(px(18.))
-                                .line_height(px(23.))
-                                .font_weight(FontWeight(720.))
-                                .text_color(rgb(match status.state {
-                                    EngineState::Processing => p.accent,
-                                    EngineState::Degraded => p.amber,
-                                    EngineState::Blocked => p.danger,
-                                    _ => p.secondary,
-                                }))
-                                .child(state),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(15.))
-                                .text_color(rgb(p.muted))
-                                .child(self.reason_label(&status)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .px(px(14.))
-                        .pt(px(6.))
-                        .pb(px(8.))
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .children(snapshot_rows.into_iter().enumerate().map(
-                            |(i, (label, value))| {
-                                div()
-                                    .min_w_0()
-                                    .min_h(px(29.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.))
-                                    .when(i < 6, |row| row.border_b_1().border_color(rgb(p.line)))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(12.))
-                                            .line_height(px(17.))
-                                            .text_color(rgb(p.muted))
-                                            .child(fixture_evidence::text(self.tr(label))),
-                                    )
-                                    .child(
-                                        self.clipped_line(
-                                            value,
-                                            self.monitor_columns().1
-                                                - 30.
-                                                - 10.
-                                                - self.text_width(
-                                                    &self.tr(label),
-                                                    12.,
-                                                    400.,
-                                                    false,
-                                                    cx,
-                                                ),
-                                            12.,
-                                            650.,
-                                            MONO_FONT,
-                                            p.text,
-                                            cx,
-                                        )
-                                        .line_height(px(17.))
-                                        .text_right(),
-                                    )
-                            },
-                        )),
-                )
-                .into_any_element(),
-            None,
-            p,
-            cx,
-        );
-        let available = self.layout.content_width - 14.;
-        let (ratio, min) = if self.layout.medium_content() {
-            (0.85 / 2.2, 205_f32)
-        } else {
-            (0.9 / 2.45, 245_f32)
-        };
-        let right = (available * ratio).max(min);
-        let (telemetry_height, snapshot_height) = self.monitor_heights(&status, cx);
-        let top = div()
+        if status.primary_reason.is_some() {
+            rows.push(("status.reason", self.reason_label(status)));
+        }
+        let compact = self.layout.medium_content();
+        let snapshot = div()
+            .w(px(if compact { 245. } else { 316. }))
+            .flex_none()
             .flex()
-            .gap(px(14.))
-            .when(self.layout.narrow_content(), |top| top.flex_col())
+            .flex_col()
+            .justify_between()
+            .p(px(if compact { 15. } else { 20. }))
+            .rounded(px(19.))
+            .border_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.surface))
+            .shadow(vec![p.surface_shadow()])
             .child(
                 div()
-                    .when(!self.layout.narrow_content(), |col| {
-                        col.w(px(available - right))
-                    })
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .h(px(telemetry_height))
-                    .child(telemetry.flex_1()),
+                    .items_center()
+                    .gap(px(9.))
+                    .child(self.icon("circle-gauge", 18., p.accent))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight(680.))
+                            .child(fixture_evidence::text(
+                                self.tr("views.monitor.snapshotTitle"),
+                            )),
+                    ),
             )
             .child(
                 div()
-                    .when(!self.layout.narrow_content(), |col| col.w(px(right)))
-                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(9.))
+                    .child(div().text_color(rgb(p.muted)).child(fixture_evidence::text(
+                        self.tr("views.monitor.pipelineLatency"),
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_color(rgb(p.accent))
+                                    .text_size(px(27.))
+                                    .line_height(px(34.))
+                                    .font_weight(FontWeight(670.))
+                                    .child(live(format!("{:.0}", m.pipeline_latency_ms))),
+                            )
+                            .when(active, |line| {
+                                line.child(div().text_color(rgb(p.muted)).child("ms"))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt(px(6.))
                     .flex()
                     .flex_col()
-                    .h(px(snapshot_height))
-                    .child(snapshot.flex_1()),
+                    .justify_around()
+                    .children(rows.into_iter().map(|(label, value)| {
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .text_size(px(if compact { 12. } else { 13. }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(p.muted))
+                                    .child(fixture_evidence::text(self.tr(label))),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight(610.))
+                                    .child(fixture_evidence::text(value)),
+                            )
+                    })),
             );
+        let top = div()
+            .flex_none()
+            .flex()
+            .gap(px(16.))
+            .h(px(if self.layout.short { 268. } else { 304. }))
+            .child(self.scope(status))
+            .child(fixture_evidence::anchor(
+                "views.monitor.snapshotTitle",
+                snapshot,
+            ));
         let route = status.active_route.as_ref();
         let route_empty = self.tr(if route.is_some() {
             "routing.notInUse"
         } else {
             "engineOutputs.inactive"
         });
-        let sources = div()
+        let render = self.endpoint_name(
+            status,
+            route.and_then(|r| r.render_endpoint_id.as_deref()),
+            &route_empty,
+        );
+        let output = self.endpoint_name(
+            status,
+            route.map(|r| r.output_endpoint_id.as_str()),
+            &self.tr("engineOutputs.inactive"),
+        );
+        let route_map = div()
             .min_w_0()
+            .px(px(16.))
+            .py(px(13.))
             .flex()
-            .flex_col()
-            .gap(px(6.))
+            .items_center()
+            .gap(px(self.route_gap()))
+            .child(self.route_node(
+                "mic-2",
+                "views.monitor.captureSource",
+                self.applied_capture_label(status),
+                p.accent,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(14.))
+                    .text_center()
+                    .text_size(px(17.))
+                    .text_color(rgb(p.muted))
+                    .child("+"),
+            )
             .child(self.route_node(
                 "speaker",
                 "views.monitor.renderSource",
-                self.endpoint_name(
-                    &status,
-                    route.and_then(|r| r.render_endpoint_id.as_deref()),
-                    &route_empty,
-                ),
+                render,
                 p.amber,
                 p,
                 cx,
             ))
+            .child(self.icon("arrow-right", 16., p.muted))
             .child(self.route_node(
-                "mic-2",
-                "views.monitor.captureSource",
-                self.applied_capture_label(&status),
+                "audio-waveform",
+                "views.monitor.processor",
+                self.applied_dsp_label(status),
                 p.accent,
                 p,
                 cx,
+            ))
+            .child(self.icon("arrow-right", 16., p.muted))
+            .child(self.route_node(
+                "cable",
+                "views.monitor.outputDestination",
+                output,
+                p.cyan,
+                p,
+                cx,
             ));
-        let connector = |merge: bool| {
-            div()
-                .flex_none()
-                .w(px(if self.layout.narrow_content() {
-                    self.layout.content_width - 30.
-                } else {
-                    22.
-                }))
-                .h(px(if self.layout.narrow_content() {
-                    18.
-                } else {
-                    30.
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    self.icon(
-                        if merge { "git-merge" } else { "arrow-right" },
-                        17.,
-                        if merge { p.accent } else { p.muted },
-                    )
-                    .when(self.layout.narrow_content(), |icon| {
-                        icon.with_transformation(Transformation::rotate(radians(
-                            std::f32::consts::FRAC_PI_2,
-                        )))
-                    }),
-                )
-        };
-        let route_width = (self.layout.content_width - 30. - 44. - 32.) / 3.1;
-        let route_map = div()
-            .min_w_0()
-            .px(px(14.))
-            .py(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(if self.layout.narrow_content() { 6. } else { 8. }))
-            .when(self.layout.narrow_content(), |map| {
-                let mut map = map.flex_col();
-                map.style().align_items = Some(AlignItems::Stretch);
-                map
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .when(!self.layout.narrow_content(), |col| {
-                        col.w(px(route_width * 1.25))
-                    })
-                    .child(sources),
-            )
-            .child(connector(true))
-            .child(
-                div()
-                    .min_w_0()
-                    .when(!self.layout.narrow_content(), |col| {
-                        col.w(px(route_width * 0.85))
-                    })
-                    .child(self.route_node(
-                        "audio-waveform",
-                        "views.monitor.processor",
-                        self.applied_dsp_label(&status),
-                        p.accent,
-                        p,
-                        cx,
-                    )),
-            )
-            .child(connector(false))
-            .child(
-                div()
-                    .min_w_0()
-                    .when(!self.layout.narrow_content(), |col| col.w(px(route_width)))
-                    .child(self.route_node(
-                        "cable",
-                        "views.monitor.outputDestination",
-                        self.endpoint_name(
-                            &status,
-                            route.map(|r| r.output_endpoint_id.as_str()),
-                            &self.tr("engineOutputs.inactive"),
-                        ),
-                        p.cyan,
-                        p,
-                        cx,
-                    )),
-            );
         let cols = if self.layout.narrow_content() {
             2
         } else if self.layout.medium_content() {
@@ -1401,114 +810,102 @@ impl Workspace {
                     )
             }),
         );
-        let modules = [
-            ("aec", "AEC3", "views.monitor.aecQuickDescription", "waves"),
-            (
-                "rnnoise",
-                "RNNoise",
-                "views.monitor.rnnoiseQuickDescription",
-                "audio-lines",
-            ),
-            (
-                "agc2",
-                "AGC2",
-                "views.monitor.agc2QuickDescription",
-                "gauge",
-            ),
-            (
-                "vadGate",
-                "VAD Gate",
-                "views.monitor.vadQuickDescription",
-                "mic-2",
-            ),
-            (
-                "limiter",
-                "Limiter",
-                "views.monitor.limiterQuickDescription",
-                "shield-check",
-            ),
-        ];
-        let tile = |(key, name, description, icon)| {
-            self.quick_control(key, name, description, icon, p, cx)
+        let section_title = |key: &str| {
+            div()
+                .text_size(px(16.))
+                .line_height(px(23.))
+                .font_weight(FontWeight(670.))
+                .child(fixture_evidence::text(self.tr(key)))
         };
-        // Separate implicit rows keep GPUI's intrinsic grid measurement at the source's natural height.
-        let quick = if self.layout.narrow_content() {
-            div()
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .children(modules.into_iter().map(tile))
-        } else if self.layout.medium_content() {
-            div()
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_none()
-                        .grid()
-                        .grid_cols(3)
-                        .gap(px(10.))
-                        .children(modules[..3].iter().copied().map(tile)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .grid()
-                        .grid_cols(2)
-                        .gap(px(10.))
-                        .children(modules[3..].iter().copied().map(tile)),
-                )
-        } else {
-            div()
-                .p(px(12.))
-                .grid()
-                .grid_cols(5)
-                .gap(px(10.))
-                .children(modules.into_iter().map(tile))
-        };
+        let quick = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("views.monitor.chainTitle"))
+                    .child(
+                        self.control("edit-chain", Action::Nav(2), p, cx)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_color(rgb(p.accent))
+                            .font_weight(FontWeight(600.))
+                            .text_size(px(12.))
+                            .child(fixture_evidence::text(self.tr("navigation.processing")))
+                            .child(self.icon("arrow-right", 14., p.accent)),
+                    ),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(5)
+                    .gap(px(if compact { 9. } else { 14. }))
+                    .children(
+                        MODULES
+                            .into_iter()
+                            .map(|(key, name)| self.quick_control(key, name, p, cx)),
+                    ),
+            );
+        let route_panel = div()
+            .w_full()
+            .rounded(px(16.))
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.line))
+            .child(route_map);
         div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(if self.layout.short { 16. } else { 20. }))
             .child(top)
+            .child(fixture_evidence::anchor("views.monitor.chainTitle", quick))
             .child(
-                self.page_panel(
-                    "network",
-                    "views.monitor.activeRoute",
-                    "views.monitor.activeRouteSubtitle",
-                    route_map.into_any_element(),
-                    None,
-                    p,
-                    cx,
-                )
-                .overflow_hidden(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title("views.monitor.activeRoute"))
+                            .child(
+                                self.control("edit-route", Action::Nav(1), p, cx)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_color(rgb(p.accent))
+                                    .font_weight(FontWeight(600.))
+                                    .text_size(px(12.))
+                                    .child(fixture_evidence::text(self.tr("navigation.routing")))
+                                    .child(self.icon("arrow-right", 14., p.accent)),
+                            ),
+                    )
+                    .child(fixture_evidence::anchor(
+                        "views.monitor.activeRoute",
+                        route_panel,
+                    )),
             )
             .child(
-                self.page_panel(
-                    "activity",
-                    "views.monitor.healthTitle",
-                    "views.monitor.healthSubtitle",
-                    health.into_any_element(),
-                    None,
-                    p,
-                    cx,
-                )
-                .overflow_hidden(),
-            )
-            .child(
-                self.page_panel(
-                    "sliders-horizontal",
-                    "views.monitor.chainTitle",
-                    "views.monitor.chainSubtitle",
-                    quick.into_any_element(),
-                    None,
-                    p,
-                    cx,
-                )
-                .overflow_hidden(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(section_title("views.monitor.healthTitle"))
+                    .child(fixture_evidence::anchor(
+                        "views.monitor.healthTitle",
+                        div()
+                            .rounded(px(16.))
+                            .border_1()
+                            .border_color(rgb(p.line))
+                            .bg(rgb(p.surface))
+                            .child(health),
+                    )),
             )
             .into_any_element()
     }
@@ -1597,26 +994,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(8.))
                     .text_color(rgb(p.secondary))
-                    .child(
-                        div()
-                            .w(px(31.))
-                            .h(px(17.))
-                            .flex_none()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(rgb(if checked { p.accent } else { p.line_strong }))
-                            .bg(rgb(if checked { p.switch_on } else { p.raised }))
-                            .relative()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(2.))
-                                    .left(px(if checked { 16. } else { 2. }))
-                                    .size(px(11.))
-                                    .rounded_full()
-                                    .bg(rgb(if checked { 0xffffff } else { p.muted })),
-                            ),
-                    )
+                    .child(self.switch_track(checked, p))
                     .child(
                         div()
                             .w(px(label_width + 2.))
@@ -2088,67 +1466,72 @@ impl Workspace {
             p,
             cx,
         );
-        let virtual_modes = div().w_full().flex().children(
-            [
-                ("vbCable", "routing.vbCableMode", VirtualDeviceMode::VbCable),
-                (
-                    "custom",
-                    "routing.customVirtualMode",
-                    VirtualDeviceMode::Custom,
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (key, label, value))| {
-                let active = mode == value;
-                let label_text = self.tr(label);
-                let available_width =
-                    (self.panel_width("views.routing.virtualBridge") - 32.) / 2. - 22.;
-                let caption_width = if i == 0
-                    && self.ui.language == Language::Chinese
-                    && self.text_width(&label_text, 13., 650., false, cx) > available_width
-                {
-                    let chars: Vec<_> = label_text.chars().collect();
-                    let first_line = chars
-                        .iter()
-                        .take(chars.len().saturating_sub(2))
-                        .copied()
-                        .collect::<String>();
-                    (self.text_width(&first_line, 13., 650., false, cx) + 1.).min(available_width)
-                } else {
-                    available_width
-                };
-                self.control(
-                    format!("virtual-mode-{key}"),
-                    Action::Set("/virtualDeviceMode".into(), json!(key)),
-                    p,
-                    cx,
-                )
-                .flex_1()
-                .min_w_0()
-                .min_h(px(34.))
-                .px(px(10.))
-                .border_1()
-                .border_color(rgb(if active { p.accent } else { p.line_strong }))
-                .bg(rgb(if active { p.accent } else { p.raised }))
-                .text_color(rgb(if active { p.accent_ink } else { p.muted }))
-                .font_weight(FontWeight(650.))
-                .text_size(px(13.))
-                .line_height(px(17.))
-                .when(i == 0, |button| button.rounded_l(px(7.)))
-                .when(i == 1, |button| button.ml(px(-1.)).rounded_r(px(7.)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_center()
-                .child(
-                    div()
-                        .w(px(caption_width))
-                        .flex_none()
-                        .child(fixture_evidence::text(label_text)),
-                )
-            }),
-        );
+        let virtual_modes = div()
+            .w_full()
+            .p(px(4.))
+            .gap(px(4.))
+            .rounded(px(11.))
+            .bg(rgb(p.bg))
+            .flex()
+            .children(
+                [
+                    ("vbCable", "routing.vbCableMode", VirtualDeviceMode::VbCable),
+                    (
+                        "custom",
+                        "routing.customVirtualMode",
+                        VirtualDeviceMode::Custom,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (key, label, value))| {
+                    let active = mode == value;
+                    let label_text = self.tr(label);
+                    let available_width =
+                        (self.panel_width("views.routing.virtualBridge") - 44.) / 2. - 20.;
+                    let caption_width = if i == 0
+                        && self.ui.language == Language::Chinese
+                        && self.text_width(&label_text, 13., 650., false, cx) > available_width
+                    {
+                        let chars: Vec<_> = label_text.chars().collect();
+                        let first_line = chars
+                            .iter()
+                            .take(chars.len().saturating_sub(2))
+                            .copied()
+                            .collect::<String>();
+                        (self.text_width(&first_line, 13., 650., false, cx) + 1.)
+                            .min(available_width)
+                    } else {
+                        available_width
+                    };
+                    self.control(
+                        format!("virtual-mode-{key}"),
+                        Action::Set("/virtualDeviceMode".into(), json!(key)),
+                        p,
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .when(active, |button| button.bg(rgba(p.nav_active_bg)))
+                    .text_color(rgb(if active { p.accent } else { p.secondary }))
+                    .font_weight(FontWeight(650.))
+                    .text_size(px(13.))
+                    .line_height(px(17.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .child(
+                        div()
+                            .w(px(caption_width))
+                            .flex_none()
+                            .child(fixture_evidence::text(label_text)),
+                    )
+                }),
+            );
         let mut virtual_body = div()
             .p(px(15.))
             .flex()
@@ -2666,6 +2049,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .child(grid)
             .child(self.page_panel(
                 "network",
                 "views.routing.active",
@@ -2675,7 +2059,6 @@ impl Workspace {
                 p,
                 cx,
             ))
-            .child(grid)
             .into_any_element()
     }
     pub(super) fn fixture_scenario(&mut self) {
@@ -3071,39 +2454,10 @@ fn grouped(value: u64) -> String {
         .collect()
 }
 
-// Canvas centers its one-pixel terminal stroke at lastX + 0.5; a full
-// history places that stroke beyond the plot instead of moving it inward.
-fn telemetry_terminal_x(sample_count: usize, width: f32) -> Option<f32> {
-    sample_count
-        .checked_sub(1)
-        .map(|last| last as f32 / 71. * width + 0.5)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Language, UI_FONT, route_tile_value_style, telemetry_terminal_x};
+    use super::{Language, UI_FONT, route_tile_value_style};
     use gpui::{FontWeight, font};
-
-    #[test]
-    fn telemetry_terminal_x_preserves_full_history_plot_boundary() {
-        for width in [1., 317., 352.5] {
-            let center = telemetry_terminal_x(72, width).unwrap();
-            assert_eq!(center, width + 0.5);
-            assert_eq!(center - 0.5, width);
-        }
-    }
-
-    #[test]
-    fn telemetry_terminal_x_preserves_partial_history_sample_spacing() {
-        assert_eq!(telemetry_terminal_x(0, 317.), None);
-        assert_eq!(telemetry_terminal_x(1, 317.), Some(0.5));
-        for count in [2, 18, 36, 71] {
-            let center = telemetry_terminal_x(count, 317.).unwrap();
-            let last_sample = (count - 1) as f32 / 71. * 317.;
-            assert_eq!(center - 0.5, last_sample);
-            assert!(center + 0.5 < 317.);
-        }
-    }
 
     #[test]
     fn route_tile_value_style_limits_mixed_fallback_to_active_physical_capture() {
