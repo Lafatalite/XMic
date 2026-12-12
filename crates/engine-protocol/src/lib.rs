@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use xmic_platform_api::EndpointDescriptor;
 
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 pub const DSP_ABI_VERSION: u32 = 2;
 pub const MAX_CAPTURE_CHANNEL_INDEX: usize = 31;
 pub const MAX_TRUSTED_VIRTUAL_AUDIO_PAIRS: usize = 32;
@@ -132,6 +132,8 @@ pub struct AecSettings {
     pub enabled: bool,
     pub preset: AecPreset,
     pub high_pass_filter_enabled: bool,
+    #[serde(default = "default_nree_enabled")]
+    pub nree_enabled: bool,
 }
 
 impl Default for AecSettings {
@@ -140,8 +142,13 @@ impl Default for AecSettings {
             enabled: true,
             preset: AecPreset::Natural,
             high_pass_filter_enabled: true,
+            nree_enabled: default_nree_enabled(),
         }
     }
+}
+
+const fn default_nree_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -611,6 +618,19 @@ impl PrimaryReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NreeStatus {
+    #[default]
+    Inactive,
+    Disabled,
+    LibraryUnsupported,
+    ModelMissing,
+    ModelRejected,
+    ModelLoaded,
+    Running,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EngineMetrics {
@@ -655,6 +675,8 @@ pub struct EngineMetrics {
     pub aec_echo_return_loss_enhancement_db: Option<f32>,
     pub aec_residual_echo_likelihood: Option<f32>,
     pub aec_attenuation_db: Option<f32>,
+    #[serde(default)]
+    pub nree_status: NreeStatus,
     pub render_peak_dbfs: Option<f32>,
     pub input_peak_dbfs: Option<f32>,
     pub aec_output_peak_dbfs: Option<f32>,
@@ -718,6 +740,7 @@ impl EngineMetrics {
         self.aec_echo_return_loss_enhancement_db = None;
         self.aec_residual_echo_likelihood = None;
         self.aec_attenuation_db = None;
+        self.nree_status = NreeStatus::Inactive;
         self.vad_probability = None;
         self.speech_vad_active = None;
         self.vad_gate_open = None;
@@ -918,6 +941,21 @@ pub enum EngineResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_aec_settings_default_to_nree_and_save_an_explicit_opt_out() {
+        let mut stored = serde_json::to_value(AecSettings::default()).unwrap();
+        assert_eq!(
+            stored.as_object_mut().unwrap().remove("nreeEnabled"),
+            Some(true.into())
+        );
+        let aec: AecSettings = serde_json::from_value(stored.clone()).unwrap();
+        assert!(aec.nree_enabled);
+        stored["nreeEnabled"] = false.into();
+        let aec: AecSettings = serde_json::from_value(stored.clone()).unwrap();
+        assert!(!aec.nree_enabled);
+        assert_eq!(serde_json::to_value(aec).unwrap(), stored);
+    }
 
     #[test]
     fn helper_status_exposes_runtime_facts_without_public_state() {
@@ -1209,6 +1247,7 @@ mod tests {
         });
         status.metrics.processed_blocks = 9;
         status.metrics.input_peak_dbfs = Some(-3.0);
+        status.metrics.nree_status = NreeStatus::Running;
 
         status.transition_to_inactive(
             EngineState::Degraded,
@@ -1219,6 +1258,7 @@ mod tests {
         assert!(status.active_route.is_none());
         assert_eq!(status.metrics.processed_blocks, 9);
         assert_eq!(status.metrics.input_peak_dbfs, None);
+        assert_eq!(status.metrics.nree_status, NreeStatus::Inactive);
     }
 
     #[test]

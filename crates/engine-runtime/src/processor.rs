@@ -1,10 +1,15 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+    sync::Arc,
+};
 
 use xmic_engine_core::{
     EchoGuard, EchoGuardConfig, SafetyLimiter, SafetyLimiterConfig, VadGate, VadGateConfig,
     DSP_FRAME_DURATION_MS, DSP_SAMPLES_PER_FRAME, MAX_RENDER_CHANNELS,
 };
-use xmic_engine_protocol::{AecPreset, DspSettings};
+use xmic_engine_protocol::{AecPreset, DspSettings, NreeStatus};
 use xmic_rnnoise_dsp::{RnnoiseConfig, RnnoiseDsp};
 use xmic_webrtc_dsp::{
     AecPreset as NativeAecPreset, Agc2Config, DspConfig, DspMetrics, WebRtcAgc2, WebRtcDsp,
@@ -13,6 +18,7 @@ use xmic_webrtc_dsp::{
 
 const ECHO_GUARD_SMOOTHING_PRE_ROLL_FRAMES: usize = 2;
 const SPEECH_ONSET_PRE_ROLL_FRAMES: usize = 4;
+const MAX_NREE_MODEL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DspFrameMetrics {
@@ -30,6 +36,7 @@ pub struct DspFrameMetrics {
 pub struct DspProcessor {
     render_channels: usize,
     aec: Option<WebRtcDsp>,
+    nree_status: NreeStatus,
     rnnoise: Option<RnnoiseDsp>,
     agc2: Option<WebRtcAgc2>,
     speech_vad_enabled: bool,
@@ -65,7 +72,7 @@ impl DspProcessor {
         } else {
             None
         };
-        Self::build(library, render_channels, settings)
+        Self::build(library, render_channels, settings, None)
     }
 
     pub fn from_library(
@@ -73,13 +80,28 @@ impl DspProcessor {
         render_channels: usize,
         settings: &DspSettings,
     ) -> Result<Self, DspProcessorError> {
-        Self::build(Some(native_library), render_channels, settings)
+        Self::build(Some(native_library), render_channels, settings, None)
+    }
+
+    pub fn from_library_with_model_path(
+        native_library: Arc<WebRtcLibrary>,
+        render_channels: usize,
+        settings: &DspSettings,
+        nree_model_path: &Path,
+    ) -> Result<Self, DspProcessorError> {
+        Self::build(
+            Some(native_library),
+            render_channels,
+            settings,
+            Some(nree_model_path),
+        )
     }
 
     fn build(
         native_library: Option<Arc<WebRtcLibrary>>,
         render_channels: usize,
         settings: &DspSettings,
+        nree_model_path: Option<&Path>,
     ) -> Result<Self, DspProcessorError> {
         if !(1..=MAX_RENDER_CHANNELS).contains(&render_channels) {
             return Err(DspProcessorError::UnsupportedRenderChannels(
@@ -90,20 +112,19 @@ impl DspProcessor {
             return Err(DspProcessorError::VadRequiresRnnoise);
         }
 
-        let aec = settings
-            .aec
-            .enabled
-            .then(|| {
-                WebRtcDsp::from_library(
-                    Arc::clone(native_library.as_ref().expect("validated native library")),
-                    DspConfig {
-                        render_channels,
-                        aec_preset: map_aec_preset(settings.aec.preset),
-                        high_pass_filter_enabled: settings.aec.high_pass_filter_enabled,
-                    },
-                )
-            })
-            .transpose()?;
+        let (aec, nree_status) = if settings.aec.enabled {
+            let library = native_library.as_ref().expect("validated native library");
+            let config = DspConfig {
+                render_channels,
+                aec_preset: map_aec_preset(settings.aec.preset),
+                high_pass_filter_enabled: settings.aec.high_pass_filter_enabled,
+            };
+            let (aec, status) =
+                build_aec(library, config, settings.aec.nree_enabled, nree_model_path)?;
+            (Some(aec), status)
+        } else {
+            (None, NreeStatus::Inactive)
+        };
         let rnnoise = settings
             .rnnoise
             .enabled
@@ -169,6 +190,7 @@ impl DspProcessor {
         Ok(Self {
             render_channels,
             aec,
+            nree_status,
             rnnoise,
             agc2,
             speech_vad_enabled,
@@ -293,6 +315,16 @@ impl DspProcessor {
         self.render_channels
     }
 
+    pub fn nree_status(&self) -> NreeStatus {
+        if self.nree_status == NreeStatus::ModelLoaded
+            && self.aec.as_ref().is_some_and(WebRtcDsp::nree_is_running)
+        {
+            NreeStatus::Running
+        } else {
+            self.nree_status
+        }
+    }
+
     pub fn aec_output(&self) -> &[f32; DSP_SAMPLES_PER_FRAME] {
         &self.aec_output
     }
@@ -319,6 +351,56 @@ impl DspProcessor {
         self.echo_guard_residual_likelihood = None;
         Ok(())
     }
+}
+
+fn build_aec(
+    library: &Arc<WebRtcLibrary>,
+    config: DspConfig,
+    nree_enabled: bool,
+    nree_model_path: Option<&Path>,
+) -> Result<(WebRtcDsp, NreeStatus), DspProcessorError> {
+    let status = if !nree_enabled {
+        NreeStatus::Disabled
+    } else if !library.supports_nree() {
+        NreeStatus::LibraryUnsupported
+    } else if let Some(path) = nree_model_path {
+        match read_nree_model(path) {
+            Ok(model) => {
+                match WebRtcDsp::from_library_with_nree(Arc::clone(library), config, &model) {
+                    Ok(aec) => return Ok((aec, NreeStatus::ModelLoaded)),
+                    Err(_) => NreeStatus::ModelRejected,
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => NreeStatus::ModelMissing,
+            Err(_) => NreeStatus::ModelRejected,
+        }
+    } else {
+        NreeStatus::ModelMissing
+    };
+    // Failure to start the optional estimator must not interrupt classic AEC3.
+    let aec = WebRtcDsp::from_library(Arc::clone(library), config)?;
+    Ok((aec, status))
+}
+
+fn read_nree_model(path: &Path) -> io::Result<Vec<u8>> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_NREE_MODEL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid NREE model file",
+        ));
+    }
+    let mut model = Vec::new();
+    File::open(path)?
+        .take(MAX_NREE_MODEL_BYTES + 1)
+        .read_to_end(&mut model)?;
+    if model.is_empty() || model.len() as u64 > MAX_NREE_MODEL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid NREE model size",
+        ));
+    }
+    Ok(model)
 }
 
 pub fn processing_latency_frames(settings: &DspSettings) -> Result<usize, DspProcessorError> {
@@ -534,8 +616,14 @@ mod tests {
             return;
         }
         let library = WebRtcLibrary::load(&native_library).unwrap();
+        let expected_nree = if library.supports_nree() {
+            NreeStatus::ModelMissing
+        } else {
+            NreeStatus::LibraryUnsupported
+        };
         let mut processor =
             DspProcessor::from_library(library, 2, &DspSettings::default()).unwrap();
+        assert_eq!(processor.nree_status(), expected_nree);
         let render = [0.0; DSP_SAMPLES_PER_FRAME * 2];
         let capture = [0.0; DSP_SAMPLES_PER_FRAME];
         let mut output = [1.0; DSP_SAMPLES_PER_FRAME];
@@ -548,6 +636,41 @@ mod tests {
             .unwrap();
 
         assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    #[ignore = "set XMIC_TEST_NREE_DLL and XMIC_TEST_NREE_MODEL to run native model inference"]
+    fn external_nree_model_runs_and_can_be_disabled() {
+        let dll = std::path::PathBuf::from(std::env::var_os("XMIC_TEST_NREE_DLL").unwrap());
+        let model = std::path::PathBuf::from(std::env::var_os("XMIC_TEST_NREE_MODEL").unwrap());
+        let library = WebRtcLibrary::load(&dll).unwrap();
+        assert!(library.supports_nree());
+        let mut settings = DspSettings::default();
+        let mut neural =
+            DspProcessor::from_library_with_model_path(library.clone(), 1, &settings, &model)
+                .unwrap();
+        assert_eq!(neural.nree_status(), NreeStatus::ModelLoaded);
+        let render =
+            std::array::from_fn::<_, DSP_SAMPLES_PER_FRAME, _>(|i| (i as f32 * 0.13).sin() * 0.1);
+        let capture = render.map(|sample| sample * 0.5);
+        let mut output = [0.0; DSP_SAMPLES_PER_FRAME];
+        for _ in 0..100 {
+            neural
+                .process_frame(&render, &capture, &mut output, 0)
+                .unwrap();
+        }
+        assert_eq!(neural.nree_status(), NreeStatus::Running);
+        assert!(output.iter().all(|sample| sample.is_finite()));
+        neural.reset_echo_path().unwrap();
+        assert_eq!(neural.nree_status(), NreeStatus::ModelLoaded);
+
+        settings.aec.nree_enabled = false;
+        let mut classic =
+            DspProcessor::from_library_with_model_path(library, 1, &settings, &model).unwrap();
+        classic
+            .process_frame(&render, &capture, &mut output, 0)
+            .unwrap();
+        assert_eq!(classic.nree_status(), NreeStatus::Disabled);
     }
 
     #[test]

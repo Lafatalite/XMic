@@ -15,6 +15,9 @@ const RESULT_OK: i32 = 0;
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type CreateFn = unsafe extern "C" fn(*const RawConfig, *mut *mut c_void) -> i32;
+type CreateWithNreeFn =
+    unsafe extern "C" fn(*const RawConfig, *const u8, usize, *mut *mut c_void) -> i32;
+type NreeIsRunningFn = unsafe extern "C" fn(*const c_void) -> u8;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
 type ProcessRenderFn = unsafe extern "C" fn(*mut c_void, *const f32, usize, usize) -> i32;
 type ProcessCaptureFn = unsafe extern "C" fn(*mut c_void, *const f32, *mut f32, usize, i32) -> i32;
@@ -124,6 +127,10 @@ impl WebRtcLibrary {
     pub fn actual_abi(&self) -> u32 {
         self.actual_abi
     }
+
+    pub fn supports_nree(&self) -> bool {
+        self.functions.create_with_nree.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -163,6 +170,22 @@ impl WebRtcDsp {
     }
 
     pub fn from_library(library: Arc<WebRtcLibrary>, config: DspConfig) -> Result<Self, DspError> {
+        Self::create(library, config, None)
+    }
+
+    pub fn from_library_with_nree(
+        library: Arc<WebRtcLibrary>,
+        config: DspConfig,
+        model: &[u8],
+    ) -> Result<Self, DspError> {
+        Self::create(library, config, Some(model))
+    }
+
+    fn create(
+        library: Arc<WebRtcLibrary>,
+        config: DspConfig,
+        model: Option<&[u8]>,
+    ) -> Result<Self, DspError> {
         if !(1..=2).contains(&config.render_channels) {
             return Err(DspError::UnsupportedRenderChannels(config.render_channels));
         }
@@ -177,8 +200,17 @@ impl WebRtcDsp {
             reserved: [0; 11],
         };
         let mut handle = ptr::null_mut();
-        let result = unsafe { (functions.create)(&raw_config, &mut handle) };
-        check_result("create", result)?;
+        if let Some(model) = model {
+            let create = functions
+                .create_with_nree
+                .ok_or(DspError::NreeUnsupported)?;
+            // The optional ABI copies the model before returning. It never stores this slice.
+            let result = unsafe { create(&raw_config, model.as_ptr(), model.len(), &mut handle) };
+            check_result("create_with_nree", result)?;
+        } else {
+            let result = unsafe { (functions.create)(&raw_config, &mut handle) };
+            check_result("create", result)?;
+        }
         let handle = NonNull::new(handle).ok_or(DspError::NullHandle)?;
 
         Ok(Self {
@@ -187,6 +219,13 @@ impl WebRtcDsp {
             functions,
             _library: library,
         })
+    }
+
+    /// Reports whether WebRTC has called the estimator since creation or the last echo path reset.
+    pub fn nree_is_running(&self) -> bool {
+        self.functions
+            .nree_is_running
+            .is_some_and(|check| unsafe { check(self.handle.as_ptr()) != 0 })
     }
 
     pub fn process_render(&mut self, interleaved: &[f32]) -> Result<(), DspError> {
@@ -374,6 +413,8 @@ impl Drop for WebRtcAgc2 {
 #[derive(Clone, Copy)]
 struct Functions {
     create: CreateFn,
+    create_with_nree: Option<CreateWithNreeFn>,
+    nree_is_running: Option<NreeIsRunningFn>,
     destroy: DestroyFn,
     process_render: ProcessRenderFn,
     process_capture: ProcessCaptureFn,
@@ -390,6 +431,14 @@ impl Functions {
                 b"xmic_webrtc_dsp_create\0",
                 "xmic_webrtc_dsp_create",
             )?,
+            create_with_nree: library
+                .get::<CreateWithNreeFn>(b"xmic_webrtc_dsp_create_with_nree\0")
+                .ok()
+                .map(|symbol| *symbol),
+            nree_is_running: library
+                .get::<NreeIsRunningFn>(b"xmic_webrtc_dsp_nree_is_running\0")
+                .ok()
+                .map(|symbol| *symbol),
             destroy: load_export(
                 library,
                 b"xmic_webrtc_dsp_destroy\0",
@@ -570,6 +619,8 @@ pub enum DspError {
     AbiMismatch { expected: u32, actual: u32 },
     #[error("WebRTC DSP returned a null handle")]
     NullHandle,
+    #[error("WebRTC DSP library does not support NREE")]
+    NreeUnsupported,
     #[error("render channel count {0} is unsupported")]
     UnsupportedRenderChannels(usize),
     #[error("render block has {actual} samples; expected {expected}")]

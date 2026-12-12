@@ -6,6 +6,7 @@ use xmic_engine_protocol::EngineSettings;
 /// This schema is intentionally a clean break. Files from earlier schemas are never guessed at or
 /// migrated; invalid files are rewritten to defaults with a reset latch that only explicit Apply clears.
 const SETTINGS_SCHEMA_VERSION: u16 = 3;
+const NREE_MODEL_FILE_NAME: &str = "residual_echo_estimator.tflite";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -28,6 +29,12 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub(crate) fn nree_model_path(&self) -> PathBuf {
+        self.path
+            .with_file_name("overrides")
+            .join(NREE_MODEL_FILE_NAME)
     }
 
     pub fn load(&self) -> SettingsLoad {

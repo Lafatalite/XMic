@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
@@ -571,6 +571,7 @@ impl RealtimeEngineController {
         let (telemetry_publisher, telemetry_receiver) = telemetry_channel();
         let settings = control.settings.clone();
         let native_library = self.native_library.clone();
+        let nree_model_path = self.settings_store.nree_model_path();
         let runtime = Arc::clone(&self.runtime);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
@@ -580,6 +581,7 @@ impl RealtimeEngineController {
                     settings,
                     native_library,
                     WorkerContext {
+                        nree_model_path,
                         stop: worker_stop,
                         fallback_requested: worker_fallback_requested,
                         fallback_reason: worker_fallback_reason,
@@ -854,6 +856,7 @@ impl SpeechProbe {
 }
 
 struct WorkerContext {
+    nree_model_path: PathBuf,
     stop: Arc<AtomicBool>,
     fallback_requested: Arc<AtomicBool>,
     fallback_reason: Arc<AtomicU8>,
@@ -880,7 +883,7 @@ fn run_worker(settings: EngineSettings, native_library: StartupDspLibrary, conte
             return;
         }
     };
-    match RealtimeSession::start(&settings, &native_library) {
+    match RealtimeSession::start(&settings, &native_library, &context.nree_model_path) {
         Ok(mut session) => {
             session.publish_initial(&runtime);
             let _ = ready.send(Ok(()));
@@ -1291,6 +1294,7 @@ impl RealtimeSession {
     fn start(
         settings: &EngineSettings,
         native_library: &StartupDspLibrary,
+        nree_model_path: &Path,
     ) -> Result<Self, SessionStartFailure> {
         let native_library = match native_library {
             StartupDspLibrary::Valid(library) => Arc::clone(library),
@@ -1418,11 +1422,15 @@ impl RealtimeSession {
             )
         })?;
 
-        let processor =
-            DspProcessor::from_library(native_library, source.render_channels(), &settings.dsp)
-                .map_err(|error| {
-                    SessionStartFailure::new(PrimaryReasonCode::DspFailure, error.to_string())
-                })?;
+        let processor = DspProcessor::from_library_with_model_path(
+            native_library,
+            source.render_channels(),
+            &settings.dsp,
+            nree_model_path,
+        )
+        .map_err(|error| {
+            SessionStartFailure::new(PrimaryReasonCode::DspFailure, error.to_string())
+        })?;
         let processing_latency_frames =
             processing_latency_frames(&settings.dsp).map_err(|error| {
                 SessionStartFailure::new(PrimaryReasonCode::DspFailure, error.to_string())
@@ -1458,6 +1466,7 @@ impl RealtimeSession {
         let mut metrics = lock_unpoisoned(runtime).metrics;
         metrics.clear_session_gauges();
         self.source.apply_stream_info(&mut metrics);
+        metrics.nree_status = self.processor.nree_status();
         lock_unpoisoned(runtime).publish(RuntimeTransition {
             state,
             output,
@@ -1482,6 +1491,7 @@ impl RealtimeSession {
         let mut metrics = initial_metrics;
         metrics.clear_session_gauges();
         self.source.apply_stream_info(&mut metrics);
+        metrics.nree_status = self.processor.nree_status();
         metrics.processing_load_mode = ProcessingLoadMode::Full;
         let counter_baseline =
             MetricBaseline::new(&metrics, &self.source.counters(), &self.output.counters());
@@ -1720,6 +1730,7 @@ impl RealtimeSession {
         let source_counters = self.source.counters();
         let output_counters = self.output.counters();
         self.source.apply_stream_info(metrics);
+        metrics.nree_status = self.processor.nree_status();
         apply_device_metrics(
             metrics,
             &source_counters,
