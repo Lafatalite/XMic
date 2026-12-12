@@ -438,6 +438,18 @@
       "presetHelp": "Natural prioritizes natural voice quality. Balanced adds stronger residual echo suppression. Strong provides maximum suppression but is more likely to attenuate near-end speech.",
       "highPass": "AEC3 high-pass filter",
       "highPassHelp": "Filter low-frequency rumble, desk vibration, and some wind noise from the microphone. This usually improves AEC stability but may make the voice slightly thinner.",
+      "nree": "Neural residual echo estimation (NREE)",
+      "nreeHelp": "Place the model at overrides/residual_echo_estimator.tflite inside the data directory shown in About. Apply the setting or restart processing to reload it. AEC3 uses its built-in estimator if the model cannot load. Estimator invoked means AEC3 called the neural estimator.",
+      "nreeAppliedStatus": "Applied status",
+      "nreeStatus": {
+        "inactive": "Inactive",
+        "disabled": "Disabled",
+        "libraryUnsupported": "DSP library unsupported",
+        "modelMissing": "Model missing",
+        "modelRejected": "Model rejected",
+        "modelLoaded": "Model loaded",
+        "running": "Estimator invoked"
+      },
       "diagnosticsAria": "AEC3 runtime diagnostics"
     },
     "diagnostics": {

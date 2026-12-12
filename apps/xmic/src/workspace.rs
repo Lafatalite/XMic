@@ -12,7 +12,7 @@ use xmic_app_runtime::{
     ui_model::SettingsDraft,
 };
 use xmic_engine_protocol::{
-    AecPreset, DelayCalibrationState, EngineSettings, EngineState, EngineStatus,
+    AecPreset, DelayCalibrationState, EngineSettings, EngineState, EngineStatus, NreeStatus,
     TrustedVirtualAudioPair,
 };
 use xmic_platform_api::DataFlow;
@@ -538,6 +538,7 @@ impl Workspace {
         engine.metrics.output_peak_dbfs = Some(-30.);
         engine.metrics.vad_probability = Some(0.86);
         engine.metrics.vad_gate_open = Some(true);
+        engine.metrics.nree_status = NreeStatus::ModelLoaded;
         engine.metrics.pipeline_latency_ms = 100.;
         engine.metrics.aec_echo_return_loss_enhancement_db = Some(18.);
         self.draft.replace(engine.settings.clone());
@@ -1821,6 +1822,7 @@ impl Workspace {
             .unwrap_or(false);
         let help = match path {
             "/dsp/aec/highPassFilterEnabled" => Some("dsp.aec.highPassHelp".into()),
+            "/dsp/aec/nreeEnabled" => Some("dsp.aec.nreeHelp".into()),
             "/dsp/agc2/adaptiveDigitalEnabled" => Some("dsp.agc2.adaptiveHelp".into()),
             "/followDefaultRender" => Some("routing.followDefaultRenderHelp".into()),
             _ => path
@@ -3410,6 +3412,65 @@ impl Workspace {
             .child(self.help_tip(id, self.tr(help_key), p, cx))
     }
 
+    fn processing_nree_control(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let status = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.engine.metrics.nree_status)
+            .unwrap_or_default();
+        let (key, tone) = match status {
+            NreeStatus::Inactive => ("dsp.aec.nreeStatus.inactive", None),
+            NreeStatus::Disabled => ("dsp.aec.nreeStatus.disabled", None),
+            NreeStatus::LibraryUnsupported => ("dsp.aec.nreeStatus.libraryUnsupported", None),
+            NreeStatus::ModelMissing => ("dsp.aec.nreeStatus.modelMissing", None),
+            NreeStatus::ModelRejected => (
+                "dsp.aec.nreeStatus.modelRejected",
+                Some(NoticeTone::Warning),
+            ),
+            NreeStatus::ModelLoaded => ("dsp.aec.nreeStatus.modelLoaded", Some(NoticeTone::Info)),
+            NreeStatus::Running => ("dsp.aec.nreeStatus.running", Some(NoticeTone::Success)),
+        };
+        let (surface, border, ink) = tone.map_or((p.raised, p.line, p.secondary), |tone| {
+            let (surface, border, ink, _) = p.notice_colors(tone);
+            (surface, border, ink)
+        });
+        div()
+            .mt(px(12.))
+            .min_h(px(52.))
+            .px(px(15.))
+            .py(px(12.))
+            .rounded(px(12.))
+            .bg(rgb(p.raised))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(px(14.))
+            .gap_y(px(7.))
+            .child(self.toggle("/dsp/aec/nreeEnabled", self.tr("dsp.aec.nree"), p, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(p.muted))
+                    .child(fixture_evidence::text(self.tr("dsp.aec.nreeAppliedStatus")))
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .bg(rgb(surface))
+                            .text_color(rgb(ink))
+                            .child(fixture_evidence::text(self.tr(key))),
+                    ),
+            )
+    }
+
     fn processing_diagnostic_cell(
         &self,
         label: String,
@@ -3893,7 +3954,12 @@ impl Workspace {
                     .child(preset_field.w(px(preset_width)).flex_none())
                     .child(high_pass.flex_1())
             };
-            body = body.child(fixture_evidence::anchor("aec-control-grid", control_grid));
+            body = body
+                .child(fixture_evidence::anchor("aec-control-grid", control_grid))
+                .child(fixture_evidence::anchor(
+                    "aec-nree-control",
+                    self.processing_nree_control(p, cx),
+                ));
             let summary = self
                 .control("expand-aec", Action::ExpandDiagnostics, p, cx)
                 .mt(px(16.))

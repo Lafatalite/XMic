@@ -118,6 +118,54 @@ fn update_controls_and_status_copy_resolve_in_both_languages() {
     }
 }
 
+#[test]
+fn aec_nree_control_uses_the_settings_field_and_localizes_each_runtime_status() {
+    use xmic_engine_protocol::{EngineSettings, NreeStatus};
+
+    let settings = serde_json::to_value(EngineSettings::default()).unwrap();
+    let source = include_str!("../src/workspace.rs");
+    let toggle_path = "/dsp/aec/nreeEnabled";
+    assert_eq!(
+        settings.pointer(toggle_path).and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(source.contains(&format!("\"{toggle_path}\"")));
+
+    let (zh, en) = locales();
+    for status in [
+        NreeStatus::Inactive,
+        NreeStatus::Disabled,
+        NreeStatus::LibraryUnsupported,
+        NreeStatus::ModelMissing,
+        NreeStatus::ModelRejected,
+        NreeStatus::ModelLoaded,
+        NreeStatus::Running,
+    ] {
+        let serialized = serde_json::to_value(status).unwrap();
+        let key = serialized.as_str().unwrap();
+        assert!(source.contains(&format!("\"dsp.aec.nreeStatus.{key}\"")));
+        for language in [&zh, &en] {
+            assert!(
+                language["dsp"]["aec"]["nreeStatus"][key].is_string(),
+                "{key}"
+            );
+        }
+    }
+    for language in [&zh, &en] {
+        let aec = &language["dsp"]["aec"];
+        assert!(
+            aec["nreeHelp"]
+                .as_str()
+                .unwrap()
+                .contains("overrides/residual_echo_estimator.tflite")
+        );
+        assert_ne!(
+            aec["nreeStatus"]["modelLoaded"],
+            aec["nreeStatus"]["running"]
+        );
+    }
+}
+
 fn numeric_paths(value: &Value, prefix: &str, result: &mut BTreeSet<String>) {
     if value.is_number() {
         result.insert(prefix.into());

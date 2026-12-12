@@ -438,6 +438,18 @@
       "presetHelp": "Natural 优先保留自然音质；Balanced 加强残余回声抑制；Strong 抑制最强，但更可能削弱近端人声。",
       "highPass": "AEC3 高通滤波器",
       "highPassHelp": "滤除麦克风中的低频隆隆声、桌面震动和部分风噪，通常能提高 AEC 稳定性；声音可能略微变薄。",
+      "nree": "神经残余回声估计（NREE）",
+      "nreeHelp": "请将模型放在「关于」所示数据目录下的 overrides/residual_echo_estimator.tflite。应用设置或重启处理即可重新加载。模型无法加载时，AEC3 使用内置估计器。「已调用估计器」表示 AEC3 调用过神经网络估计器。",
+      "nreeAppliedStatus": "已应用状态",
+      "nreeStatus": {
+        "inactive": "未运行",
+        "disabled": "已关闭",
+        "libraryUnsupported": "DSP 库不支持",
+        "modelMissing": "缺少模型",
+        "modelRejected": "模型无法加载",
+        "modelLoaded": "模型已加载",
+        "running": "已调用估计器"
+      },
       "diagnosticsAria": "AEC3 运行诊断"
     },
     "diagnostics": {
