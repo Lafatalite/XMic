@@ -320,18 +320,10 @@ impl Worker {
             runtime.paths.config_dir.clone(),
             lifecycle.start_engine_on_launch(),
         )?);
-        let monitor = match start_system_lifecycle_monitor() {
-            Ok(monitor) => {
-                match LifecycleListener::start(monitor, engine.clone(), lifecycle.clone()) {
-                    Ok(worker) => Some(worker),
-                    Err(error) => {
-                        lifecycle.monitor_failed(&engine, error);
-                        None
-                    }
-                }
-            }
+        let monitor = match LifecycleListener::start(engine.clone(), lifecycle.clone()) {
+            Ok(listener) => Some(listener),
             Err(error) => {
-                lifecycle.monitor_failed(&engine, error.to_string());
+                lifecycle.monitor_failed(&engine, error);
                 None
             }
         };
@@ -689,7 +681,23 @@ impl Worker {
         self.poll_update_check();
         self.poll_file_update();
         self.snapshot.service_error = None;
-        match self.endpoints.endpoints() {
+        let engine = &self.snapshot.engine;
+        let waiting_for_devices = engine.desired_enabled
+            && engine.state != xmic_engine_protocol::EngineState::Processing
+            && (!crate::route_validation::processing_route_ready(
+                &engine.settings,
+                &engine.endpoints,
+            ) || engine.primary_reason.as_ref().is_some_and(|reason| {
+                use xmic_engine_protocol::PrimaryReasonCode::*;
+                matches!(
+                    reason.code,
+                    WaitingForCapture
+                        | WaitingForPlayback
+                        | WaitingForVirtualOutput
+                        | AudioDeviceFailure
+                )
+            }));
+        match self.endpoints.poll(waiting_for_devices) {
             Ok(endpoints) => {
                 let status = self.engine.status(endpoints.as_ref().clone());
                 self.lifecycle.synchronize_engine_state(
@@ -731,6 +739,13 @@ impl Worker {
         shared: &Mutex<Option<ApplicationSnapshot>>,
     ) {
         let refresh_requested = matches!(command, ApplicationCommand::Refresh);
+        // Start and Apply check WASAPI directly. Don't follow either with a stale route snapshot.
+        if matches!(
+            command,
+            ApplicationCommand::Refresh | ApplicationCommand::Start | ApplicationCommand::Apply(_)
+        ) {
+            self.endpoints.invalidate();
+        }
         let result = match command {
             ApplicationCommand::Start => self.lifecycle.start_manually(&self.engine),
             ApplicationCommand::Stop => self.lifecycle.stop_manually(&self.engine),
@@ -910,32 +925,58 @@ struct LifecycleListener {
     worker: Option<JoinHandle<()>>,
 }
 impl LifecycleListener {
+    fn connect(
+        engine: &EngineController,
+        lifecycle: &LifecycleController,
+    ) -> Option<SystemLifecycleMonitor> {
+        let result = start_system_lifecycle_monitor().and_then(|monitor| {
+            // On reconnect, MonitorFailed keeps processing and the speech probe paused
+            // until both the snapshot and any events queued during the query are applied.
+            for event in monitor.current_session_events()? {
+                lifecycle.handle_system_event(event, engine);
+            }
+            while let Some(event) = monitor.recv_timeout(Duration::ZERO)? {
+                lifecycle.handle_system_event(event, engine);
+            }
+            lifecycle.monitor_restored(engine);
+            Ok(monitor)
+        });
+        match result {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                lifecycle.monitor_failed(engine, error.to_string());
+                None
+            }
+        }
+    }
+
     fn start(
-        monitor: SystemLifecycleMonitor,
         engine: Arc<EngineController>,
         lifecycle: Arc<LifecycleController>,
     ) -> Result<Self, String> {
-        // Apply queued session events before the first endpoint-aware engine poll.
-        while let Some(event) = monitor
-            .recv_timeout(Duration::ZERO)
-            .map_err(|e| e.to_string())?
-        {
-            lifecycle.handle_system_event(event, &engine);
-        }
+        // Establish availability before the first endpoint-aware engine poll.
+        let mut monitor = Self::connect(&engine, &lifecycle);
         let stop = Arc::new(AtomicBool::new(false));
         let requested = stop.clone();
         let worker = thread::Builder::new()
             .name("xmic-lifecycle-events".into())
             .spawn(move || {
                 while !requested.load(Ordering::Acquire) {
-                    match monitor.recv_timeout(Duration::from_millis(100)) {
+                    let Some(active) = &monitor else {
+                        thread::park_timeout(Duration::from_secs(3));
+                        if !requested.load(Ordering::Acquire) {
+                            monitor = Self::connect(&engine, &lifecycle);
+                        }
+                        continue;
+                    };
+                    match active.recv_timeout(Duration::from_millis(100)) {
                         Ok(Some(event)) => lifecycle.handle_system_event(event, &engine),
                         Ok(None) => {}
                         Err(error) => {
                             if !requested.load(Ordering::Acquire) {
                                 lifecycle.monitor_failed(&engine, error.to_string());
                             }
-                            break;
+                            monitor = None;
                         }
                     }
                 }
@@ -949,6 +990,7 @@ impl LifecycleListener {
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }

@@ -3,14 +3,14 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
-        Arc, OnceLock,
+        Arc,
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use windows::{
-    core::{w, PCWSTR},
+    core::{w, PCWSTR, PWSTR},
     Win32::{
         Foundation::{
             GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -18,8 +18,10 @@ use windows::{
         System::{
             LibraryLoader::GetModuleHandleW,
             RemoteDesktop::{
-                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-                NOTIFY_FOR_THIS_SESSION,
+                WTSActive, WTSDisconnected, WTSFreeMemory, WTSQuerySessionInformationW,
+                WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+                WTS_SESSIONSTATE_UNLOCK,
             },
         },
         UI::WindowsAndMessaging::{
@@ -48,6 +50,35 @@ pub struct SystemLifecycleMonitor {
 }
 
 impl SystemLifecycleMonitor {
+    /// Query after registration so changes during the query are queued for the listener.
+    /// Session notifications alone do not describe a lock or disconnect that already happened.
+    pub fn current_session_events(&self) -> Result<[SystemLifecycleEvent; 2], PlatformError> {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0;
+        unsafe {
+            WTSQuerySessionInformationW(
+                None,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+        }
+        .map_err(|error| operation_error("query Windows session state", error))?;
+        if buffer.is_null() {
+            return Err(PlatformError::Operation(
+                "missing Windows session state".into(),
+            ));
+        }
+        // WTSSessionInfoEx returns a WTSINFOEXW allocation, despite the string-typed API.
+        let info = (bytes as usize >= size_of::<WTSINFOEXW>())
+            .then(|| unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() });
+        unsafe { WTSFreeMemory(buffer.0.cast()) };
+        info.as_ref().and_then(session_events).ok_or_else(|| {
+            PlatformError::Operation("Windows session state is not yet available".into())
+        })
+    }
+
     pub fn recv_timeout(
         &self,
         timeout: Duration,
@@ -73,6 +104,27 @@ impl SystemLifecycleMonitor {
             join_background_worker(worker, "system lifecycle monitor")
         })
     }
+}
+
+fn session_events(info: &WTSINFOEXW) -> Option<[SystemLifecycleEvent; 2]> {
+    if info.Level != 1 {
+        return None;
+    }
+    // Level 1 selects this union member. Unknown states keep the engine paused until the next query.
+    let session = unsafe { info.Data.WTSInfoExLevel1 };
+    let connection = if session.SessionState == WTSActive {
+        SystemLifecycleEvent::SessionConnected
+    } else if session.SessionState == WTSDisconnected {
+        SystemLifecycleEvent::SessionDisconnected
+    } else {
+        return None;
+    };
+    let lock = match session.SessionFlags as u32 {
+        WTS_SESSIONSTATE_LOCK => SystemLifecycleEvent::SessionLocked,
+        WTS_SESSIONSTATE_UNLOCK => SystemLifecycleEvent::SessionUnlocked,
+        _ => return None,
+    };
+    Some([connection, lock])
 }
 
 impl Drop for SystemLifecycleMonitor {
@@ -208,27 +260,25 @@ fn run_monitor(
 }
 
 fn register_window_class() -> Result<(), PlatformError> {
-    static REGISTRATION: OnceLock<Result<(), String>> = OnceLock::new();
-    REGISTRATION
-        .get_or_init(|| {
-            let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: HINSTANCE(module.0),
-                lpszClassName: WINDOW_CLASS_NAME,
-                ..Default::default()
-            };
-            let atom = unsafe { RegisterClassW(&class) };
-            if atom != 0 || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS {
-                Ok(())
-            } else {
-                Err(windows::core::Error::from_thread().to_string())
-            }
-        })
-        .clone()
-        .map_err(|error| {
-            PlatformError::Operation(format!("register lifecycle monitor window class: {error}"))
-        })
+    // A failed first registration must not poison subsequent monitor starts.
+    let module = unsafe { GetModuleHandleW(None) }
+        .map_err(|error| operation_error("get lifecycle monitor module handle", error))?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: HINSTANCE(module.0),
+        lpszClassName: WINDOW_CLASS_NAME,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&class) } != 0
+        || unsafe { GetLastError() } == ERROR_CLASS_ALREADY_EXISTS
+    {
+        Ok(())
+    } else {
+        Err(operation_error(
+            "register lifecycle monitor window class",
+            windows::core::Error::from_thread(),
+        ))
+    }
 }
 
 fn run_message_loop() -> Result<(), PlatformError> {
@@ -307,6 +357,53 @@ fn classify_message(message: u32, event: usize) -> Option<SystemLifecycleEvent> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_session_events_require_known_connection_and_lock_state() {
+        use windows::Win32::System::RemoteDesktop::{
+            WTSConnected, WTSINFOEX_LEVEL1_W, WTSINFOEX_LEVEL_W, WTS_SESSIONSTATE_UNKNOWN,
+        };
+        let mut info = WTSINFOEXW::default();
+        assert_eq!(session_events(&info), None);
+        info.Level = 1;
+        for (state, flags, expected) in [
+            (
+                WTSActive,
+                WTS_SESSIONSTATE_UNLOCK,
+                Some([
+                    SystemLifecycleEvent::SessionConnected,
+                    SystemLifecycleEvent::SessionUnlocked,
+                ]),
+            ),
+            (
+                WTSActive,
+                WTS_SESSIONSTATE_LOCK,
+                Some([
+                    SystemLifecycleEvent::SessionConnected,
+                    SystemLifecycleEvent::SessionLocked,
+                ]),
+            ),
+            (
+                WTSDisconnected,
+                WTS_SESSIONSTATE_LOCK,
+                Some([
+                    SystemLifecycleEvent::SessionDisconnected,
+                    SystemLifecycleEvent::SessionLocked,
+                ]),
+            ),
+            (WTSActive, WTS_SESSIONSTATE_UNKNOWN, None),
+            (WTSConnected, WTS_SESSIONSTATE_UNLOCK, None),
+        ] {
+            info.Data = WTSINFOEX_LEVEL_W {
+                WTSInfoExLevel1: WTSINFOEX_LEVEL1_W {
+                    SessionState: state,
+                    SessionFlags: flags as i32,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(session_events(&info), expected);
+        }
+    }
 
     #[test]
     fn classifies_session_and_power_messages() {
