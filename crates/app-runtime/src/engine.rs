@@ -32,22 +32,21 @@ use xmic_webrtc_dsp::{WebRtcLibrary, ABI_VERSION as WEBRTC_ABI_VERSION};
 
 use crate::{
     route_validation::{
-        configuration_issue, default_multimedia_capture, is_standard_vb_cable_capture,
-        notification_probe_route_safe, opened_virtual_output_issue, route_wait_reason,
+        configuration_issue, default_multimedia_capture, notification_probe_capture_safe,
+        notification_probe_route_safe, opened_virtual_output_issue, physical_capture_conflicts,
+        render_output_conflict, route_endpoints_conflict, route_wait_reason, selected_render,
     },
     settings_store::{SettingsLoad, SettingsStore},
 };
 
 mod load;
 mod telemetry;
-mod topology;
 
 use load::{ProcessingHistogram, ProcessingOverloadController, PROCESSING_BUDGET_US};
 use telemetry::{
     telemetry_channel, RealtimeTelemetry, ReasonUpdate, RuntimeTransition, TelemetryPublisher,
     TelemetryReceiver,
 };
-use topology::{validate_capture_output_topology, validate_physical_capture, validate_topology};
 
 const _: () = assert!(DSP_ABI_VERSION == WEBRTC_ABI_VERSION);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -777,18 +776,9 @@ fn run_notification_probe(
     let verification_snapshot = WasapiPlatform::new()
         .active_endpoints()
         .unwrap_or_else(|_| endpoint_snapshot.clone());
-    if validate_physical_capture(&source.info().capture_endpoint).is_err()
-        || !capture_matches_selected_physical(
-            &settings,
-            &source.info().capture_endpoint,
-            &verification_snapshot,
-        )
-        || !notification_probe_route_safe(&settings, &verification_snapshot)
-        || capture_is_configured_virtual(
-            &settings,
-            &source.info().capture_endpoint,
-            &verification_snapshot,
-        )
+    let opened_capture = &source.info().capture_endpoint;
+    if !capture_matches_selected_physical(&settings, opened_capture, &verification_snapshot)
+        || !notification_probe_capture_safe(&settings, opened_capture, &verification_snapshot)
     {
         let _ = source.stop();
         return;
@@ -1391,36 +1381,30 @@ impl RealtimeSession {
                 "the selected physical capture changed while the audio session was opening",
             ));
         }
-        if capture_is_configured_virtual(
+        let output_endpoint = &output.info().endpoint;
+        if let Some(render) = source.render_endpoint() {
+            if let Some(issue) = render_output_conflict(settings, render, output_endpoint) {
+                return Err(SessionStartFailure::configuration(
+                    "the opened playback reference conflicts with the virtual output",
+                    issue,
+                ));
+            }
+            if selected_render(settings, &verification_snapshot)
+                .is_some_and(|selected| selected.id != render.id)
+            {
+                return Err(SessionStartFailure::waiting(
+                    PrimaryReasonCode::WaitingForPlayback,
+                    settings.render_endpoint_id.clone(),
+                    "the playback reference changed while the audio session was opening",
+                ));
+            }
+        }
+        validate_opened_capture(
             settings,
             source.capture_endpoint(),
+            output_endpoint,
             &verification_snapshot,
-        ) {
-            return Err(SessionStartFailure::configuration(
-                "the configured virtual capture cannot be used as the physical microphone",
-                ConfigurationIssue::PhysicalCaptureRequired {
-                    virtual_capture_endpoint_id: Some(source.capture_endpoint().id.clone()),
-                },
-            ));
-        }
-
-        match &source {
-            AudioSource::Duplex(duplex) => validate_topology(
-                duplex,
-                &output.info().endpoint,
-                settings.follow_default_render,
-            ),
-            AudioSource::Capture(capture) => validate_capture_output_topology(
-                &capture.info().capture_endpoint,
-                &output.info().endpoint,
-            ),
-        }
-        .map_err(|error| {
-            SessionStartFailure::configuration(
-                error,
-                opened_route_configuration_issue(settings, &source, &output.info().endpoint),
-            )
-        })?;
+        )?;
 
         let processor = DspProcessor::from_library_with_model_path(
             native_library,
@@ -1791,43 +1775,7 @@ fn capture_matches_selected_physical(
     if let Some(configured_id) = settings.capture_endpoint_id.as_deref() {
         return capture.id == configured_id;
     }
-    default_multimedia_capture(endpoints)
-        .is_some_and(|selected| selected.id == capture.id || same_endpoint_group(selected, capture))
-}
-
-fn capture_is_configured_virtual(
-    settings: &EngineSettings,
-    capture: &EndpointDescriptor,
-    endpoints: &[EndpointDescriptor],
-) -> bool {
-    if is_standard_vb_cable_capture(capture) {
-        return true;
-    }
-    let Some(configured_id) = settings.virtual_capture_endpoint_id.as_deref() else {
-        return false;
-    };
-    if configured_id == capture.id
-        || settings.trusted_virtual_audio_pairs.iter().any(|pair| {
-            pair.capture_endpoint_id == configured_id
-                && pair
-                    .capture_name
-                    .trim()
-                    .eq_ignore_ascii_case(capture.friendly_name.trim())
-        })
-    {
-        return true;
-    }
-    endpoints
-        .iter()
-        .find(|endpoint| endpoint.flow == DataFlow::Capture && endpoint.id == configured_id)
-        .is_some_and(|configured| same_endpoint_group(capture, configured))
-}
-
-fn same_endpoint_group(left: &EndpointDescriptor, right: &EndpointDescriptor) -> bool {
-    left.group_id
-        .as_deref()
-        .zip(right.group_id.as_deref())
-        .is_some_and(|(left, right)| !left.is_empty() && left == right)
+    default_multimedia_capture(endpoints).is_some_and(|selected| selected.id == capture.id)
 }
 
 fn default_capture_identity_is_unverifiable(
@@ -1842,48 +1790,23 @@ fn default_capture_identity_is_unverifiable(
         })
 }
 
-fn capture_output_configuration_issue(
+fn validate_opened_capture(
     settings: &EngineSettings,
     capture: &EndpointDescriptor,
     output: &EndpointDescriptor,
-) -> Option<ConfigurationIssue> {
-    if capture.id == output.id || same_endpoint_group(capture, output) {
-        return Some(ConfigurationIssue::PhysicalCaptureRequired {
-            virtual_capture_endpoint_id: Some(capture.id.clone()),
-        });
+    endpoints: &[EndpointDescriptor],
+) -> Result<(), SessionStartFailure> {
+    if physical_capture_conflicts(settings, capture, endpoints)
+        || route_endpoints_conflict(settings, capture, output)
+    {
+        return Err(SessionStartFailure::configuration(
+            "the opened capture conflicts with the configured virtual audio bridge",
+            ConfigurationIssue::PhysicalCaptureRequired {
+                virtual_capture_endpoint_id: Some(capture.id.clone()),
+            },
+        ));
     }
-    if capture_is_configured_virtual(settings, capture, &[]) {
-        return Some(ConfigurationIssue::PhysicalCaptureRequired {
-            virtual_capture_endpoint_id: Some(capture.id.clone()),
-        });
-    }
-    None
-}
-
-fn opened_route_configuration_issue(
-    settings: &EngineSettings,
-    source: &AudioSource,
-    output: &EndpointDescriptor,
-) -> ConfigurationIssue {
-    let capture = source.capture_endpoint();
-    if let Some(issue) = capture_output_configuration_issue(settings, capture, output) {
-        return issue;
-    }
-    if let Some(render) = source.render_endpoint() {
-        if render.id == output.id || same_endpoint_group(render, output) {
-            return ConfigurationIssue::VirtualRouteConflict {
-                kind: if settings.follow_default_render {
-                    xmic_engine_protocol::VirtualRouteConflictKind::DefaultRender
-                } else {
-                    xmic_engine_protocol::VirtualRouteConflictKind::FixedRender
-                },
-                endpoint_id: render.id.clone(),
-            };
-        }
-    }
-    ConfigurationIssue::PhysicalCaptureRequired {
-        virtual_capture_endpoint_id: settings.virtual_capture_endpoint_id.clone(),
-    }
+    Ok(())
 }
 
 struct FallbackSession {
@@ -1919,10 +1842,6 @@ impl FallbackSession {
                 settings,
                 source.capture_endpoint(),
                 &endpoint_snapshot,
-            ) || capture_is_configured_virtual(
-                settings,
-                source.capture_endpoint(),
-                &endpoint_snapshot,
             ) {
                 return Err(SessionStartFailure::configuration(
                     "the reused processing capture is no longer a safe physical microphone",
@@ -1931,24 +1850,12 @@ impl FallbackSession {
                     },
                 ));
             }
-            validate_capture_output_topology(source.capture_endpoint(), &output.info().endpoint)
-                .map_err(|error| {
-                    SessionStartFailure::configuration(
-                        error,
-                        capture_output_configuration_issue(
-                            settings,
-                            source.capture_endpoint(),
-                            &output.info().endpoint,
-                        )
-                        .unwrap_or_else(|| {
-                            ConfigurationIssue::PhysicalCaptureRequired {
-                                virtual_capture_endpoint_id: Some(
-                                    source.capture_endpoint().id.clone(),
-                                ),
-                            }
-                        }),
-                    )
-                })?;
+            validate_opened_capture(
+                settings,
+                source.capture_endpoint(),
+                &output.info().endpoint,
+                &endpoint_snapshot,
+            )?;
             let capture_endpoint_id = source.capture_endpoint().id.clone();
             return Ok(Self {
                 source: Some(source),
@@ -2052,38 +1959,14 @@ impl FallbackSession {
                             "the opened capture no longer matches the selected physical microphone",
                         );
                     } else {
-                        if capture_is_configured_virtual(
+                        if let Err(error) = validate_opened_capture(
                             settings,
                             &source.info().capture_endpoint,
+                            &output.info().endpoint,
                             &verification_snapshot,
                         ) {
-                            let capture_endpoint_id = source.info().capture_endpoint.id.clone();
                             let _ = source.stop();
-                            return Err(SessionStartFailure::configuration(
-                            "the configured virtual capture cannot be used as the physical microphone",
-                            ConfigurationIssue::PhysicalCaptureRequired {
-                                virtual_capture_endpoint_id: Some(capture_endpoint_id),
-                            },
-                        ));
-                        }
-                        if let Err(error) = validate_capture_output_topology(
-                            &source.info().capture_endpoint,
-                            &output.info().endpoint,
-                        ) {
-                            let issue = capture_output_configuration_issue(
-                                settings,
-                                &source.info().capture_endpoint,
-                                &output.info().endpoint,
-                            )
-                            .unwrap_or_else(|| {
-                                ConfigurationIssue::PhysicalCaptureRequired {
-                                    virtual_capture_endpoint_id: settings
-                                        .virtual_capture_endpoint_id
-                                        .clone(),
-                                }
-                            });
-                            let _ = source.stop();
-                            return Err(SessionStartFailure::configuration(error, issue));
+                            return Err(error);
                         }
                         let route = ActiveRoute {
                             render_endpoint_id: None,
@@ -3272,7 +3155,6 @@ mod tests {
         };
         let unexpected = EndpointDescriptor {
             id: "unexpected-capture".to_owned(),
-            group_id: Some("unexpected-group".to_owned()),
             ..selected.clone()
         };
 
@@ -3299,7 +3181,7 @@ mod tests {
             default_roles: Vec::new(),
         };
 
-        assert!(capture_is_configured_virtual(
+        assert!(physical_capture_conflicts(
             &EngineSettings::default(),
             &capture,
             &[],
@@ -3320,7 +3202,12 @@ mod tests {
             flow: xmic_platform_api::DataFlow::Capture,
             default_roles: Vec::new(),
         };
-        assert!(capture_is_configured_virtual(&settings, &capture, &[]));
+        let output = EndpointDescriptor {
+            id: "virtual-output".to_owned(),
+            flow: DataFlow::Render,
+            ..capture.clone()
+        };
+        assert!(validate_opened_capture(&settings, &capture, &output, &[]).is_err());
     }
 
     #[test]
@@ -3343,7 +3230,7 @@ mod tests {
             flow: DataFlow::Capture,
             default_roles: Vec::new(),
         };
-        assert!(capture_is_configured_virtual(&settings, &capture, &[]));
+        assert!(physical_capture_conflicts(&settings, &capture, &[]));
     }
 
     #[test]
@@ -3368,7 +3255,7 @@ mod tests {
             flow: DataFlow::Capture,
             default_roles: Vec::new(),
         };
-        assert!(capture_is_configured_virtual(
+        assert!(physical_capture_conflicts(
             &settings,
             &capture,
             &[configured]

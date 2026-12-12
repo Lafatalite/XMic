@@ -1,9 +1,11 @@
 //! Live signal monitoring, module shortcuts and device routing.
 use super::route_presentation::{
-    effective_virtual_mode, known_cable_offline, physical_capture_options, trusted_pair,
+    effective_virtual_mode, known_cable_offline, physical_capture_options,
 };
 use super::*;
-use xmic_app_runtime::route_validation::{configuration_issue, standard_vb_cable_pair};
+use xmic_app_runtime::route_validation::{
+    configuration_issue, custom_pair_confirmed, standard_vb_cable_pair,
+};
 use xmic_engine_protocol::{
     ConfigurationIssue, DelayCalibrationState, PrimaryReasonCode, VirtualDeviceIssueReason,
     VirtualDeviceMode, VirtualRouteConflictKind,
@@ -1327,7 +1329,7 @@ impl Workspace {
         };
         let cable = standard_vb_cable_pair(endpoints);
         let mode = effective_virtual_mode(settings, endpoints);
-        let trusted = trusted_pair(settings).is_some();
+        let trusted = custom_pair_confirmed(settings, endpoints);
         let offline = trusted
             && (!endpoints
                 .iter()

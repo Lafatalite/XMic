@@ -387,7 +387,7 @@
     "selectCustomVirtualCapture": "选择对应的 capture endpoint",
     "savedVirtualCaptureUnavailable": "已保存的虚拟读取端当前不可用",
     "confirmCustomPair": "我确认这是虚拟音频设备对，不会通过音响或耳机播放声音",
-    "confirmCustomPairHelp": "确认会按当前 endpoint 设备对保存。驱动重装或 endpoint ID 变化后需要重新确认。",
+    "confirmCustomPairHelp": "请核对驱动路由，确保写入信号进入选定的读取端，并与物理麦克风和播放参考隔离。端点 ID 或名称变化后需重新确认。",
     "customPairIncomplete": "请完整选择虚拟设备的写入端和读取端。",
     "customPairUnconfirmed": "请确认所选设备是虚拟音频设备对。",
     "manageTrustedDevices": "管理已确认设备",

@@ -1,45 +1,20 @@
 //! Presentation and draft selection for the original Monitor/Routing controls.
 use xmic_app_runtime::route_validation::{
-    is_standard_vb_cable_capture, same_endpoint_or_group, same_known_group, standard_vb_cable_pair,
-    trusted_virtual_capture_name_matches,
+    physical_capture_conflicts, same_known_group, standard_vb_cable_pair,
 };
-use xmic_engine_protocol::{EngineSettings, TrustedVirtualAudioPair, VirtualDeviceMode};
+use xmic_engine_protocol::{EngineSettings, VirtualDeviceMode};
 use xmic_platform_api::{DataFlow, DeviceRole, EndpointDescriptor};
 
 pub(super) fn physical_capture_options<'a>(
     settings: &EngineSettings,
     endpoints: &'a [EndpointDescriptor],
 ) -> Vec<&'a EndpointDescriptor> {
-    let output = endpoints
-        .iter()
-        .find(|e| Some(&e.id) == settings.output_endpoint_id.as_ref());
-    let configured = endpoints.iter().find(|e| {
-        e.flow == DataFlow::Capture && Some(&e.id) == settings.virtual_capture_endpoint_id.as_ref()
-    });
     endpoints
         .iter()
         .filter(|e| {
-            e.flow == DataFlow::Capture
-                && !is_standard_vb_cable_capture(e)
-                && !settings
-                    .virtual_capture_endpoint_id
-                    .as_deref()
-                    .is_some_and(|id| {
-                        trusted_virtual_capture_name_matches(settings, id, e)
-                            || configured
-                                .is_some_and(|configured| same_endpoint_or_group(e, configured))
-                    })
-                && !output.is_some_and(|output| same_known_group(e, output))
+            e.flow == DataFlow::Capture && !physical_capture_conflicts(settings, e, endpoints)
         })
         .collect()
-}
-
-pub(super) fn trusted_pair(settings: &EngineSettings) -> Option<&TrustedVirtualAudioPair> {
-    (settings.virtual_device_mode == Some(VirtualDeviceMode::Custom)).then_some(())?;
-    settings.trusted_virtual_audio_pairs.iter().find(|pair| {
-        Some(&pair.render_endpoint_id) == settings.output_endpoint_id.as_ref()
-            && Some(&pair.capture_endpoint_id) == settings.virtual_capture_endpoint_id.as_ref()
-    })
 }
 
 pub(super) fn known_cable_offline(
@@ -145,8 +120,10 @@ pub(super) fn select_follow_default(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xmic_app_runtime::route_validation::configuration_issue;
-    use xmic_engine_protocol::{ConfigurationIssue, VirtualDeviceIssueReason};
+    use xmic_app_runtime::route_validation::{configuration_issue, custom_pair_confirmed};
+    use xmic_engine_protocol::{
+        ConfigurationIssue, TrustedVirtualAudioPair, VirtualDeviceIssueReason,
+    };
     fn endpoint(id: &str, flow: DataFlow, name: &str, group: Option<&str>) -> EndpointDescriptor {
         EndpointDescriptor {
             platform: "windows".into(),
@@ -214,7 +191,7 @@ mod tests {
             Some("custom-read")
         );
         assert!(draft.output_endpoint_id.is_none());
-        assert!(trusted_pair(&draft).is_none());
+        assert!(!custom_pair_confirmed(&draft, &endpoints()));
         assert_eq!(
             configuration_issue(&draft, &endpoints()),
             Some(ConfigurationIssue::VirtualDeviceRequired {
@@ -223,18 +200,26 @@ mod tests {
         );
     }
     #[test]
-    fn physical_choices_exclude_virtual_return_and_group_siblings() {
+    fn custom_physical_choices_exclude_only_the_virtual_return_and_cable() {
         let mut draft = EngineSettings {
             capture_endpoint_id: Some("mic".into()),
             ..Default::default()
         };
-        select_custom_render(&mut draft, &endpoints(), Some("custom-write".into()));
+        let mut devices = endpoints();
+        devices.push(endpoint(
+            "hardware-in",
+            DataFlow::Capture,
+            "Hardware input",
+            Some("custom"),
+        ));
+        select_custom_capture(&mut draft, Some("custom-read".into()));
+        select_custom_render(&mut draft, &devices, Some("custom-write".into()));
         assert_eq!(
-            physical_capture_options(&draft, &endpoints())
+            physical_capture_options(&draft, &devices)
                 .iter()
                 .map(|e| e.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["mic"]
+            vec!["mic", "hardware-in"]
         );
     }
     #[test]
@@ -262,7 +247,7 @@ mod tests {
                 render_name: "Virtual write".into(),
                 capture_name: "Virtual read".into(),
             });
-        assert!(trusted_pair(&draft).is_some());
+        assert!(custom_pair_confirmed(&draft, &endpoints()));
         assert_eq!(
             effective_virtual_mode(&draft, &endpoints()),
             VirtualDeviceMode::Custom

@@ -1159,7 +1159,7 @@
   },
   {
     "name": "a custom virtual capture cannot double as the physical input",
-    "why": "Reading the cable's own output as the microphone feeds processed audio back through the whole chain. The two ends share a container here, so the group check is what catches it.",
+    "why": "Reading the cable's own output as the microphone feeds processed audio back through the whole chain. The physical input and virtual return select the same capture endpoint ID.",
     "settings": {
       "followDefaultRender": true,
       "renderEndpointId": null,
@@ -1576,5 +1576,102 @@
       "type": "virtualDeviceRequired",
       "reason": "customPairUnconfirmed"
     }
+  },
+  {
+    "name": "a confirmed custom bridge can share a device with the physical input and playback",
+    "why": "An audio interface can expose separate hardware and virtual endpoints under one Windows container.",
+    "settings": {
+      "followDefaultRender": false,
+      "renderEndpointId": "hw-playback",
+      "captureEndpointId": "hw-capture",
+      "outputEndpointId": "vc-write",
+      "virtualDeviceMode": "custom",
+      "virtualCaptureEndpointId": "vc-read",
+      "trustedVirtualAudioPairs": [
+        {
+          "renderEndpointId": "vc-write",
+          "captureEndpointId": "vc-read",
+          "renderName": "Virtual Playback (Audio Interface)",
+          "captureName": "Virtual Capture (Audio Interface)"
+        }
+      ],
+      "captureChannel": null,
+      "knownVbCablePair": null,
+      "degradedOutput": "silence",
+      "dsp": {
+        "aec": {
+          "enabled": true,
+          "preset": "natural",
+          "highPassFilterEnabled": true
+        },
+        "rnnoise": {
+          "enabled": true,
+          "mix": 1
+        },
+        "agc2": {
+          "enabled": false,
+          "adaptiveDigitalEnabled": true,
+          "fixedGainDb": 0,
+          "headroomDb": 5,
+          "maxGainDb": 6,
+          "initialGainDb": 0,
+          "maxGainChangeDbPerSecond": 3,
+          "maxOutputNoiseLevelDbfs": -55
+        },
+        "vadGate": {
+          "enabled": true,
+          "threshold": 0.7,
+          "confirmationMs": 40,
+          "holdMs": 300,
+          "floorDb": -20,
+          "attackMs": 10,
+          "releaseMs": 150
+        },
+        "limiter": {
+          "gainDb": 0,
+          "ceilingDbfs": -1,
+          "releaseMs": 50
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "platform": "windows",
+        "id": "hw-playback",
+        "groupId": "shared-audio-interface",
+        "friendlyName": "Speakers (Audio Interface)",
+        "flow": "render",
+        "defaultRoles": [
+          "multimedia"
+        ]
+      },
+      {
+        "platform": "windows",
+        "id": "hw-capture",
+        "groupId": "shared-audio-interface",
+        "friendlyName": "Hardware Mic (Audio Interface)",
+        "flow": "capture",
+        "defaultRoles": [
+          "multimedia"
+        ]
+      },
+      {
+        "platform": "windows",
+        "id": "vc-write",
+        "groupId": "shared-audio-interface",
+        "friendlyName": "Virtual Playback (Audio Interface)",
+        "flow": "render",
+        "defaultRoles": []
+      },
+      {
+        "platform": "windows",
+        "id": "vc-read",
+        "groupId": "shared-audio-interface",
+        "friendlyName": "Virtual Capture (Audio Interface)",
+        "flow": "capture",
+        "defaultRoles": []
+      }
+    ],
+    "expected": null
   }
 ]
