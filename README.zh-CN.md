@@ -8,7 +8,7 @@ XMic 是一款纯本地运行的 Windows 麦克风处理工具。它从物理麦
 
 ## 软件截图
 
-![XMic 处理链路](docs/images/xmic-processing-chain-zh-CN.png)
+![XMic 声音处理页，使用模拟音频数据](docs/images/xmic-processing-chain-zh-CN.png)
 
 ## 功能
 
@@ -24,7 +24,8 @@ XMic 是一款纯本地运行的 Windows 麦克风处理工具。它从物理麦
 - 持续 CPU 过载时整条 DSP 链统一退化，并在设备与负载稳定后自动恢复。
 - 主开关关闭时虚拟输出保持未激活。临时 capture-only probe 检测到持续语音后每次应用运行最多提醒一次，但不会转发麦克风声音。
 - 支持系统托盘后台运行。DSP 控件统一修改 draft，并通过一次由 fallback 承接的 Apply 提交；“当前活动路由”始终显示已应用设置和实际 endpoint，跟随默认麦克风时会明确标注解析结果。
-- 提供响应式 Bento 工作区与跟随系统、浅色、深色三种外观主题，配有侧栏常驻实时 I/O 电平表、分组式 AEC3 运行诊断，以及「关于」页面的一键复制脱敏诊断摘要。
+- 「控制台」显示语音概率、回声衰减和信号路径。点击模块卡片可进入参数页，卡片上的开关可直接修改草稿。底部常驻输入输出电平表和启停按钮。
+- 支持跟随系统、浅色和深色主题，动效遵循 Windows 动画设置。「声音处理」提供 AEC3 运行诊断，「关于」可一键复制脱敏诊断摘要。
 - 「关于」页提供零录音的 Debug 全链路追踪：按秒记录播放参考、原始麦克风、AEC3 输出与最终输出四级峰值，以及硬件流格式、时钟漂移、队列与断流事件，并附自动判读提示。
 - 支持开机启动以及启动后自动开始处理。
 - 锁屏、断开 Windows 会话或睡眠时暂停处理并释放音频设备；会话恢复后根据保留的用户意图自动恢复。
@@ -63,6 +64,14 @@ XMic 不会修改 Windows 默认播放设备或默认麦克风。使用自动播
 4. 内嵌的官方库。
 
 替换库不做 checksum 或签名校验，只检查导出符号与 ABI 版本。若选中的库缺失、损坏或不兼容，XMic 不会静默回退到内嵌库：验证会 fail closed，音频遵循已配置的降级输出策略。所有形态同一时间只允许一个 XMic 实例，因此在已有实例运行时再执行带 `--dsp-library` 的副本只会聚焦现有窗口并提示 override 未生效。
+
+### 启用 AEC3 神经残余回声估计
+
+「声音处理 → AEC3」默认开启 **NREE**。安装支持 NREE 的 DSP DLL 后，将你有权使用的兼容 TFLite 模型命名为 `residual_echo_estimator.tflite`，放在「关于」显示的数据目录下的 `overrides` 文件夹。标准模式使用 `%APPDATA%\com.mengshouer.xmic\overrides`，便携模式使用 `data\overrides`。放置新模型后，关闭再开启音频处理即可重新加载。修改 NREE 开关后点击「应用」。
+
+已应用状态会显示模型是否加载，以及 WebRTC 是否调用了估计器。未找到模型、模型无法加载或当前 DLL 缺少 NREE 时，仍会运行经典 AEC3。模型文件从本地读取。
+
+构建可选 DLL 需要 Visual Studio 2022 C++ 工具、带 Windows 调试工具的 Windows SDK 10.0.26100.0，以及 PATH 中可用的 `python3`。执行 `pwsh -File scripts/bootstrap-webrtc.ps1` 同步源码后，运行 `pwsh -File scripts/build-webrtc.ps1 -Nree`。脚本使用 WebRTC 锁定的 GN 和 Ninja，将 DLL 和第三方声明写入 `artifacts/webrtc-nree/win-x64/`，保留原有内嵌 DSP。先从托盘退出 XMic，再用 `--dsp-library` 指定该 DLL 启动。
 
 ## 从源码构建
 

@@ -8,7 +8,7 @@ Download the latest Windows x64 installer, standalone executable, or portable ar
 
 ## Screenshot
 
-![XMic processing chain](docs/images/xmic-processing-chain-en.png)
+![XMic Processing view with simulated audio data](docs/images/xmic-processing-chain-en.png)
 
 ## Features
 
@@ -24,7 +24,8 @@ Download the latest Windows x64 installer, standalone executable, or portable ar
 - Falls back as one complete chain during sustained CPU overload and restores processing after load and devices stabilize.
 - Keeps the virtual output inactive while the main switch is Off. A temporary capture-only probe can send one notification per app run after sustained speech is detected; it never forwards microphone audio.
 - Supports background operation from the system tray. DSP controls edit a shared draft and are applied together through one fallback-backed Apply action; Current active route always shows applied settings and actual endpoints, explicitly identifying a resolved default microphone.
-- Provides a responsive Bento workspace with System, Light, and Dark appearance themes, a persistent sidebar live I/O level meter, grouped AEC3 runtime diagnostics, and one-click redacted diagnostics in the About view.
+- The Console shows voice probability, echo attenuation, and the signal path. Select a module to edit its parameters or use its switch to update the draft. Input and output meters and the start/stop button stay visible across all tabs.
+- Supports System, Light, and Dark themes and follows the Windows animation setting. Processing includes AEC3 runtime diagnostics. About lets you copy a redacted diagnostic summary in one click.
 - Offers a zero-audio Debug trace in the About view that records per-second render, raw microphone, post-AEC3, and final output peaks together with stream formats, clock drift, queue depth, dropout events, and automatic findings.
 - Supports launch at sign-in and optional automatic processing after startup.
 - Pauses processing and releases audio devices while Windows is locked, disconnected, or sleeping, then automatically recovers the preserved desired state after the session returns.
@@ -94,6 +95,12 @@ cargo xtask artifacts
 ```
 
 Existing audio settings and trusted endpoint pairs retain their paths. Language and theme are stored in `app-preferences.json`; the initial native launch starts these two preferences from defaults rather than reading the old WebView profile. Fully exit the old tray instance before upgrading. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Optional AEC3 neural residual echo estimation (NREE)
+
+After `scripts/bootstrap-webrtc.ps1` finishes, make sure `python3` is on PATH. Use Visual Studio 2022 C++ tools and Windows SDK 10.0.26100.0 with Debugging Tools for Windows. Run `pwsh -File scripts/build-webrtc.ps1 -Nree` to build the optional DLL and third-party notices in `artifacts/webrtc-nree/win-x64/`. The build uses the GN and Ninja versions pinned by WebRTC. The embedded DSP stays unchanged.
+
+Fully exit XMic and start it with `--dsp-library` pointing to that DLL. Place a compatible model you have permission to use at `overrides/residual_echo_estimator.tflite` under the data directory shown in About. Restart processing after changing the model. **Processing → AEC3** enables NREE by default and reports when the estimator runs. Classic AEC3 remains available if the library lacks NREE support or the model cannot load.
 
 ## Acknowledgements
 
