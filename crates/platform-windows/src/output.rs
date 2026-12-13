@@ -30,8 +30,9 @@ use crate::{
 };
 
 const OUTPUT_RING_BLOCKS: usize = 32;
-const OUTPUT_TARGET_QUEUE_FRAMES: u64 = (DSP_SAMPLES_PER_FRAME * 3) as u64;
-const OUTPUT_START_QUEUE_FRAMES: u64 = OUTPUT_TARGET_QUEUE_FRAMES;
+const OUTPUT_TARGET_QUEUE_FRAMES: u64 = (DSP_SAMPLES_PER_FRAME * 2) as u64;
+const OUTPUT_RECOVERY_QUEUE_FRAMES: u64 = (DSP_SAMPLES_PER_FRAME * 3) as u64;
+const OUTPUT_RECOVERY_DURATION_FRAMES: u64 = DSP_SAMPLE_RATE_HZ as u64 * 30;
 const QUEUE_FILL_SMOOTHING: f64 = 0.1;
 const RATE_CORRECTION_PER_FRAME: f64 = 0.000_005;
 const MAX_RATE_CORRECTION: f64 = 0.005;
@@ -295,6 +296,7 @@ impl PreparedOutput {
 }
 
 struct OutputRateController {
+    recovery_frames_remaining: u64,
     smoothed_queue_frames: f64,
     input_step: f64,
 }
@@ -302,6 +304,7 @@ struct OutputRateController {
 impl Default for OutputRateController {
     fn default() -> Self {
         Self {
+            recovery_frames_remaining: 0,
             smoothed_queue_frames: OUTPUT_TARGET_QUEUE_FRAMES as f64,
             input_step: 1.0,
         }
@@ -309,6 +312,27 @@ impl Default for OutputRateController {
 }
 
 impl OutputRateController {
+    fn target_queue_frames(&self) -> u64 {
+        if self.recovery_frames_remaining > 0 {
+            OUTPUT_RECOVERY_QUEUE_FRAMES
+        } else {
+            OUTPUT_TARGET_QUEUE_FRAMES
+        }
+    }
+
+    fn on_underrun(&mut self) {
+        self.recovery_frames_remaining = OUTPUT_RECOVERY_DURATION_FRAMES;
+        self.reset(0);
+    }
+
+    // Count only successfully rendered audio. After 30 stable seconds, let the
+    // existing rate correction drain the extra block without dropping samples.
+    fn on_rendered(&mut self, frames: u32) {
+        self.recovery_frames_remaining = self
+            .recovery_frames_remaining
+            .saturating_sub(u64::from(frames));
+    }
+
     fn reset(&mut self, queue_depth_frames: u64) {
         self.smoothed_queue_frames = queue_depth_frames as f64;
         self.input_step = 1.0;
@@ -317,7 +341,7 @@ impl OutputRateController {
     fn update(&mut self, queue_depth_frames: u64) -> i64 {
         self.smoothed_queue_frames = self.smoothed_queue_frames * (1.0 - QUEUE_FILL_SMOOTHING)
             + queue_depth_frames as f64 * QUEUE_FILL_SMOOTHING;
-        let queue_error = self.smoothed_queue_frames - OUTPUT_TARGET_QUEUE_FRAMES as f64;
+        let queue_error = self.smoothed_queue_frames - self.target_queue_frames() as f64;
         let correction = (queue_error * RATE_CORRECTION_PER_FRAME)
             .clamp(-MAX_RATE_CORRECTION, MAX_RATE_CORRECTION);
         self.input_step = 1.0 + correction;
@@ -494,7 +518,8 @@ fn write_available_output(prepared: &mut PreparedOutput) -> Result<(), PlatformE
     let mut underrun_frames = 0u64;
     let mut underrun_started = false;
     let queue_depth_frames = prepared.queue_depth_frames();
-    if prepared.prebuffering && queue_depth_frames >= OUTPUT_START_QUEUE_FRAMES {
+    if prepared.prebuffering && queue_depth_frames >= prepared.rate_controller.target_queue_frames()
+    {
         prepared.prebuffering = false;
         prepared.has_started_audio = true;
         prepared.underrun_active = false;
@@ -525,7 +550,7 @@ fn write_available_output(prepared: &mut PreparedOutput) -> Result<(), PlatformE
             underrun_started = !prepared.underrun_active;
             prepared.underrun_active = true;
             prepared.prebuffering = true;
-            prepared.rate_controller.reset(0);
+            prepared.rate_controller.on_underrun();
             prepared.reset_resampler();
             prepared
                 .counters
@@ -542,6 +567,9 @@ fn write_available_output(prepared: &mut PreparedOutput) -> Result<(), PlatformE
             .render_client
             .ReleaseBuffer(available, 0)
             .map_err(|error| operation_error("release WASAPI output buffer", error))?;
+    }
+    if !prepared.prebuffering {
+        prepared.rate_controller.on_rendered(available);
     }
     prepared
         .counters
@@ -608,6 +636,24 @@ mod tests {
         let low_adjustment = controller.update(OUTPUT_TARGET_QUEUE_FRAMES - 480);
         assert!(low_adjustment < 0);
         assert!(controller.input_step() < 1.0);
+    }
+
+    #[test]
+    fn underrun_restores_one_block_until_thirty_seconds_of_stable_output() {
+        let mut controller = OutputRateController::default();
+        assert_eq!(controller.target_queue_frames(), 960);
+        controller.on_underrun();
+        assert_eq!(controller.target_queue_frames(), 1440);
+        controller.reset(1440);
+        assert_eq!(controller.update(1440), 0);
+        controller.on_rendered(48_000 * 29);
+        controller.on_underrun();
+        controller.reset(1440);
+        controller.on_rendered(48_000 * 30 - 1);
+        assert_eq!(controller.target_queue_frames(), 1440);
+        controller.on_rendered(1);
+        assert_eq!(controller.target_queue_frames(), 960);
+        assert!(controller.update(1440) > 0);
     }
 
     #[test]
