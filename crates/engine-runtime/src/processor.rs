@@ -17,7 +17,8 @@ use xmic_webrtc_dsp::{
 };
 
 const ECHO_GUARD_SMOOTHING_PRE_ROLL_FRAMES: usize = 2;
-const SPEECH_ONSET_PRE_ROLL_FRAMES: usize = 4;
+// Retain 20 ms of audio before the first speech candidate, in addition to confirmation.
+const SPEECH_ONSET_PRE_ROLL_FRAMES: usize = 2;
 const MAX_NREE_MODEL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -573,13 +574,16 @@ mod tests {
     }
 
     #[test]
-    fn processing_latency_matches_each_preset() {
-        let natural = DspSettings::default();
-        let mut strong = natural.clone();
-        strong.aec.preset = AecPreset::Strong;
-
-        assert_eq!(processing_latency_frames(&natural).unwrap(), 8);
-        assert_eq!(processing_latency_frames(&strong).unwrap(), 15);
+    fn processing_latency_respects_confirmation_and_bypassed_stages() {
+        let mut settings = DspSettings::default();
+        for (ms, frames) in [(10, 3), (20, 4), (21, 5), (40, 6), (1_000, 102)] {
+            settings.vad_gate.confirmation_ms = ms;
+            assert_eq!(processing_latency_frames(&settings).unwrap(), frames);
+        }
+        settings.vad_gate.enabled = false;
+        assert_eq!(processing_latency_frames(&settings).unwrap(), 1);
+        settings.rnnoise.enabled = false;
+        assert_eq!(processing_latency_frames(&settings).unwrap(), 0);
     }
 
     #[test]
@@ -590,16 +594,17 @@ mod tests {
         let mut strong = natural.clone();
         strong.aec.preset = AecPreset::Strong;
 
-        assert_eq!(processing_latency_frames(&natural).unwrap(), 8);
-        assert_eq!(processing_latency_frames(&balanced).unwrap(), 8);
-        assert_eq!(processing_latency_frames(&strong).unwrap(), 15);
+        assert_eq!(processing_latency_frames(&natural).unwrap(), 4);
+        assert_eq!(processing_latency_frames(&balanced).unwrap(), 4);
+        assert_eq!(processing_latency_frames(&strong).unwrap(), 11);
     }
 
     #[test]
     fn gate_latency_keeps_audio_before_the_first_speech_candidate() {
         let echo_guard = EchoGuardConfig::default();
 
-        assert_eq!(gate_pre_roll_frames(true, 12, echo_guard), 15);
+        assert_eq!(gate_pre_roll_frames(true, 2, echo_guard), 3);
+        assert_eq!(gate_pre_roll_frames(true, 12, echo_guard), 13);
         assert_eq!(gate_pre_roll_frames(false, 12, echo_guard), 0);
     }
 

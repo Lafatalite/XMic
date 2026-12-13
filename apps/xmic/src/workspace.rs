@@ -8,10 +8,10 @@ use std::{
 use xmic_app_runtime::{
     preferences::{Language, ThemePreference, UiPreferences},
     service::{ApplicationCommand, ApplicationService, ApplicationSnapshot},
-    ui_model::SettingsDraft,
+    ui_model::{SettingsDraft, estimated_processing_latency_ms},
 };
 use xmic_engine_protocol::{
-    AecPreset, DelayCalibrationState, EngineSettings, EngineState, EngineStatus, NreeStatus,
+    DelayCalibrationState, EngineSettings, EngineState, EngineStatus, NreeStatus,
     TrustedVirtualAudioPair,
 };
 use xmic_platform_api::DataFlow;
@@ -380,19 +380,6 @@ fn slider_drag_update<T>(dragging: &mut Option<T>, event: &MouseMoveEvent) -> Sl
 
 fn stop_slider_drag<T>(dragging: &mut Option<T>) -> bool {
     dragging.take().is_some()
-}
-
-fn estimated_processing_latency_ms(settings: &EngineSettings) -> u32 {
-    let confirmation_frames = (settings.dsp.vad_gate.confirmation_ms as f32 / 10.).ceil() as u32;
-    let echo_guard_enabled = settings.dsp.aec.enabled
-        && settings.dsp.vad_gate.enabled
-        && matches!(settings.dsp.aec.preset, AecPreset::Strong);
-    let gate_frames = if settings.dsp.vad_gate.enabled {
-        confirmation_frames.saturating_sub(1) + 4 + if echo_guard_enabled { 6 - 1 + 2 } else { 0 }
-    } else {
-        0
-    };
-    (u32::from(settings.dsp.rnnoise.enabled) + gate_frames) * 10
 }
 
 impl Workspace {
@@ -3288,7 +3275,7 @@ impl Workspace {
                 .draft
                 .settings
                 .as_ref()
-                .map(estimated_processing_latency_ms)
+                .and_then(estimated_processing_latency_ms)
                 .unwrap_or_default();
             body = body.child(
                 div()

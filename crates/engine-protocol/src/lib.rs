@@ -241,7 +241,7 @@ impl Default for VadGateSettings {
 /// Every 10 ms of confirmation costs 10 ms of gate look-ahead, so this value dominates the added
 /// microphone latency and decides how short an utterance can be before the gate drops it entirely.
 const fn default_vad_confirmation_ms() -> u32 {
-    40
+    20
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(settings.dsp.rnnoise.mix, 1.0);
         assert!(!settings.dsp.agc2.enabled);
         assert!(settings.dsp.vad_gate.enabled);
-        assert_eq!(settings.dsp.vad_gate.confirmation_ms, 40);
+        assert_eq!(settings.dsp.vad_gate.confirmation_ms, 20);
         assert_eq!(settings.dsp.vad_gate.hold_ms, 300);
         assert_eq!(settings.dsp.vad_gate.floor_db, -20.0);
         assert_eq!(settings.dsp.limiter.gain_db, 0.0);

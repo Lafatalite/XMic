@@ -48,6 +48,15 @@ pub const VIEWS: [ViewId; 4] = [
     ViewId::About,
 ];
 
+/// Use the same frame budget as the audio worker when previewing draft changes.
+pub fn estimated_processing_latency_ms(
+    settings: &xmic_engine_protocol::EngineSettings,
+) -> Option<usize> {
+    xmic_engine_runtime::processing_latency_frames(&settings.dsp)
+        .ok()?
+        .checked_mul(xmic_engine_core::DSP_FRAME_DURATION_MS)
+}
+
 pub fn marker_offset(viewport_height: f32) -> f32 {
     (viewport_height * 0.28).min(180.0)
 }
@@ -75,6 +84,17 @@ pub fn meter_fill_percent(peak: Option<f32>, active: bool) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_preview_matches_the_low_latency_chain_and_guard() {
+        let mut settings = xmic_engine_protocol::EngineSettings::default();
+        settings.dsp.aec.preset = xmic_engine_protocol::AecPreset::Balanced;
+        assert_eq!(estimated_processing_latency_ms(&settings), Some(40));
+        settings.dsp.aec.preset = xmic_engine_protocol::AecPreset::Strong;
+        assert_eq!(estimated_processing_latency_ms(&settings), Some(110));
+        settings.dsp.vad_gate.enabled = false;
+        assert_eq!(estimated_processing_latency_ms(&settings), Some(10));
+    }
 
     #[test]
     fn clean_draft_follows_snapshots() {
