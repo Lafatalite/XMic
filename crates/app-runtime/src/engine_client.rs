@@ -109,6 +109,8 @@ struct SupervisorState {
     recovery_attempt: usize,
     crashes: CrashTracker,
     cached_status: EngineStatus,
+    /// Bootstrap settings are placeholders until the helper returns a snapshot or accepts Apply.
+    settings_loaded: bool,
     operation_generation: u64,
     supervisor_warning: Option<String>,
     speech_notice_shown: bool,
@@ -233,6 +235,7 @@ impl EngineController {
                 recovery_attempt: 0,
                 crashes: CrashTracker::default(),
                 cached_status: bootstrap,
+                settings_loaded: false,
                 operation_generation: 0,
                 supervisor_warning: None,
                 speech_notice_shown: false,
@@ -272,29 +275,35 @@ impl EngineController {
         if !self.session_available.load(Ordering::Acquire) {
             return self.session_revoked_status_locked(&mut state, endpoints);
         }
-        // Use the cached settings only to keep an already-running probe alive. The fresh helper
-        // response is checked against the current endpoint snapshot below; if the answer changed,
-        // one corrective status request starts or stops the probe without resetting it every poll.
-        let now = Instant::now();
-        let cached_route_issue =
-            crate::route_validation::configuration_issue(&state.cached_status.settings, &endpoints);
-        let cached_route_became_valid =
-            state.observed_route_issue.is_some() && cached_route_issue.is_none();
-        let cached_settings = state.cached_status.settings.clone();
-        observe_route_environment(
-            &mut state,
-            &cached_settings,
-            &endpoints,
-            cached_route_issue.as_ref(),
-            now,
-        );
-        state.observed_route_issue = cached_route_issue.clone();
-        let cached_probe_allowed = self.session_available.load(Ordering::Acquire)
-            && self.notification_probe_allowed.load(Ordering::Acquire)
-            && !settings_reset_pending(&state.cached_status)
-            && !state.desired_enabled
-            && notification_probe_route_safe(&state.cached_status.settings, &endpoints);
-        match self.get_status_locked(&mut state, cached_probe_allowed) {
+        let mut cached_route_became_valid = false;
+        let mut cached_probe_allowed = false;
+        let result = if state.settings_loaded {
+            let settings = state.cached_status.settings.clone();
+            let issue = crate::route_validation::configuration_issue(&settings, &endpoints);
+            cached_route_became_valid = state.observed_route_issue.is_some() && issue.is_none();
+            observe_route_environment(
+                &mut state,
+                &settings,
+                &endpoints,
+                issue.as_ref(),
+                Instant::now(),
+            );
+            state.observed_route_issue = issue;
+            // Keep an existing probe alive until the fresh snapshot is checked below.
+            cached_probe_allowed = self.session_available.load(Ordering::Acquire)
+                && self.notification_probe_allowed.load(Ordering::Acquire)
+                && !settings_reset_pending(&state.cached_status)
+                && !state.desired_enabled
+                && notification_probe_route_safe(&settings, &endpoints);
+            self.get_status_locked(&mut state, cached_probe_allowed)
+        } else {
+            // A locked login can retire the helper before its first status reply. Validating
+            // bootstrap defaults here would block the very helper that owns the saved route.
+            // Fetch settings without starting audio or granting a microphone probe.
+            let permit = notification_probe_permit(&state, false);
+            self.request_status_snapshot_locked(&mut state, permit)
+        };
+        match result {
             Ok(mut status) => {
                 if self.session_operation_revoked(&state) {
                     return self.session_revoked_status_locked(&mut state, endpoints);
@@ -368,6 +377,15 @@ impl EngineController {
                     Instant::now(),
                 );
                 state.observed_route_issue = route_issue.clone();
+                if !state.settings_loaded
+                    && status.desired_enabled
+                    && route_issue.is_none()
+                    && should_start_degraded_session(&status, state.helper_session_start_pending)
+                {
+                    state
+                        .restart_not_before
+                        .get_or_insert_with(|| Instant::now() + ROUTE_STABILITY_WINDOW);
+                }
                 if status.desired_enabled
                     && !status.primary_reason.as_ref().is_some_and(|reason| {
                         matches!(
@@ -452,6 +470,7 @@ impl EngineController {
                     Instant::now(),
                 );
                 state.cached_status = status.clone();
+                state.settings_loaded = true;
                 status
             }
             Err(error) if is_session_revoked_error(&error) => {
@@ -483,10 +502,14 @@ impl EngineController {
                 let mut status = state.cached_status.clone();
                 status.endpoints = endpoints;
                 status.desired_enabled = state.desired_enabled;
-                let route_issue = crate::route_validation::configuration_issue(
-                    &status.settings,
-                    &status.endpoints,
-                );
+                let route_issue = if state.settings_loaded {
+                    crate::route_validation::configuration_issue(
+                        &status.settings,
+                        &status.endpoints,
+                    )
+                } else {
+                    None
+                };
                 let route_blocked = state.desired_enabled
                     && reset_reason.is_none()
                     && !crash_latched
@@ -668,6 +691,7 @@ impl EngineController {
             return Err(SESSION_REVOKED_ERROR.to_owned());
         }
         state.cached_status.settings = settings;
+        state.settings_loaded = true;
         state.observed_route_issue = None;
         state.route_fingerprint = None;
         state.route_change_pending = false;
@@ -858,6 +882,7 @@ impl EngineController {
             }
         };
         state.cached_status = current.clone();
+        state.settings_loaded = true;
         if settings_reset_pending(&current) {
             state.desired_enabled = true;
             state.cached_status.desired_enabled = true;
@@ -2212,6 +2237,7 @@ mod tests {
             recovery_attempt: 0,
             crashes: CrashTracker::default(),
             cached_status: EngineStatus::bootstrap(Vec::new()),
+            settings_loaded: false,
             operation_generation: 0,
             supervisor_warning: None,
             speech_notice_shown: false,
@@ -2347,6 +2373,106 @@ mod tests {
             ),
         ];
         (settings, endpoints)
+    }
+
+    #[test]
+    fn locked_startup_retries_the_helper_before_diagnosing_the_route() {
+        let state = supervisor_state();
+        let mut controller = scripted_controller(state);
+        // Exercise the real spawn guard, which scripted requests normally bypass.
+        *lock_unpoisoned(&controller.scripted_requests) = None;
+        controller.executable = std::env::current_exe().unwrap().join("missing-helper.exe");
+        controller.set_session_available(false);
+        let locked = controller.status(Vec::new());
+        assert_eq!(
+            locked.primary_reason.unwrap().code,
+            PrimaryReasonCode::SessionUnavailable
+        );
+        controller.set_session_available(true);
+        let status = controller.status(Vec::new());
+        assert_eq!(status.state, EngineState::Degraded);
+        let reason = status.primary_reason.unwrap();
+        assert_eq!(reason.code, PrimaryReasonCode::HelperUnavailable);
+        assert!(reason.detail.unwrap().contains("start audio engine helper"));
+        let state = lock_unpoisoned(&controller.state);
+        assert!(state.observed_route_issue.is_none());
+        assert!(state.route_fingerprint.is_none());
+        assert!(state.restart_not_before.is_some());
+        assert!(!state.settings_loaded);
+    }
+
+    fn confirmed_custom_route() -> (EngineSettings, Vec<EndpointDescriptor>) {
+        let (mut settings, mut endpoints) = ready_route();
+        endpoints[2].friendly_name = "Virtual playback 3/4".into();
+        endpoints[3].friendly_name = "Virtual capture 3/4".into();
+        settings.virtual_device_mode = Some(xmic_engine_protocol::VirtualDeviceMode::Custom);
+        settings.trusted_virtual_audio_pairs =
+            vec![xmic_engine_protocol::TrustedVirtualAudioPair {
+                render_endpoint_id: endpoints[2].id.clone(),
+                capture_endpoint_id: endpoints[3].id.clone(),
+                render_name: endpoints[2].friendly_name.clone(),
+                capture_name: endpoints[3].friendly_name.clone(),
+            }];
+        (settings, endpoints)
+    }
+
+    #[test]
+    fn unlock_loads_the_confirmed_custom_route_before_automatic_start() {
+        let (settings, endpoints) = confirmed_custom_route();
+        let controller = scripted_controller(supervisor_state());
+        controller.set_session_available(false);
+        assert!(controller.status(endpoints.clone()).desired_enabled);
+        controller.set_session_available(true);
+
+        let mut idle = helper_status(false, EngineOutput::Inactive, None);
+        idle.settings = settings.clone();
+        expect_status(
+            &controller,
+            &lock_unpoisoned(&controller.state),
+            idle.clone(),
+        );
+        let loaded = controller.status(endpoints.clone());
+        assert_eq!(loaded.settings, settings);
+        assert!(loaded.configuration_issue().is_none());
+        assert_eq!(loaded.output, EngineOutput::Inactive);
+        {
+            let mut state = lock_unpoisoned(&controller.state);
+            assert!(state.settings_loaded && state.processing_route_ready);
+            assert!(state.restart_not_before.is_some());
+            assert!(state.observed_route_issue.is_none());
+            state.restart_not_before = Some(Instant::now());
+            expect_status(&controller, &state, idle);
+            expect_fallback_restart(&controller);
+            let mut running = helper_status(true, EngineOutput::Processed, None);
+            running.settings = settings;
+            expect_status(&controller, &state, running);
+        }
+        assert_eq!(controller.status(endpoints).state, EngineState::Processing);
+    }
+
+    #[test]
+    fn loaded_settings_still_block_an_unsafe_route_after_unlock() {
+        let (mut settings, endpoints) = confirmed_custom_route();
+        settings.capture_endpoint_id = settings.virtual_capture_endpoint_id.clone();
+        let controller = scripted_controller(supervisor_state());
+        controller.set_session_available(false);
+        controller.status(endpoints.clone());
+        controller.set_session_available(true);
+        let mut idle = helper_status(false, EngineOutput::Inactive, None);
+        idle.settings = settings;
+        expect_status(&controller, &lock_unpoisoned(&controller.state), idle);
+        let status = controller.status(endpoints);
+        assert_eq!(status.state, EngineState::Blocked);
+        assert!(matches!(
+            status.configuration_issue(),
+            Some(ConfigurationIssue::PhysicalCaptureRequired { .. })
+        ));
+        let mut state = lock_unpoisoned(&controller.state);
+        assert!(state.observed_route_issue.is_some());
+        assert!(controller
+            .ensure_process_locked(&mut state)
+            .unwrap_err()
+            .contains("audio route is blocked"));
     }
 
     // Own a disposable process without launching XMic or loading audio devices. Its open stdin
@@ -2513,6 +2639,7 @@ mod tests {
             assert_eq!(settings, fixture_settings);
             let mut state = supervisor_state();
             state.cached_status.settings = settings.clone();
+            state.settings_loaded = true;
             let controller = Arc::new(scripted_controller(state));
             *lock_unpoisoned(&controller.scripted_requests) = None;
             let pipe_name = prepare_test_helper(&controller);
